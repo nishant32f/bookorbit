@@ -92,6 +92,7 @@ function makeFileStat(overrides: Partial<{ ino: bigint; size: number | bigint; m
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockStat.mockReset();
   vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
   vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
   vi.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
@@ -208,7 +209,7 @@ describe('handleUnlink', () => {
     mockRepo.replaceDuplicateBookWithMovedBook.mockResolvedValue({ bookId: 12, libraryId: 9, duplicateBookId: 77 });
     mockStat.mockImplementation((path) => {
       if (path === destinationPath) return Promise.resolve(makeFileStat());
-      return Promise.reject(new Error('ENOENT'));
+      return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     });
 
     const result = await makeService().handleUnlink(sourcePath);
@@ -258,7 +259,7 @@ describe('handleUnlink', () => {
     mockRepo.replaceDuplicateBookWithMovedBook.mockResolvedValue({ bookId: 14, libraryId: 9, duplicateBookId: 88 });
     mockStat.mockImplementation((path) => {
       if (path === destinationPath) return Promise.resolve(makeFileStat());
-      return Promise.reject(new Error('ENOENT'));
+      return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     });
 
     const result = await makeService().handleUnlink(sourcePath);
@@ -423,7 +424,7 @@ describe('handleUnlinkDir', () => {
 
 describe('handleCreate — file', () => {
   it('returns noop when stat fails (path no longer exists)', async () => {
-    mockStat.mockRejectedValue(new Error('ENOENT'));
+    mockStat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
     const result = await makeService().handleCreate('/books/Author/ghost.epub');
 
@@ -688,7 +689,9 @@ describe('handleCreate — directory (folder restoration)', () => {
   });
 
   it('requires a directory scan when files for missing books no longer exist on disk', async () => {
-    mockStat.mockResolvedValueOnce(makeFileStat({ isDirectory: true, isFile: false })).mockRejectedValueOnce(new Error('ENOENT'));
+    mockStat
+      .mockResolvedValueOnce(makeFileStat({ isDirectory: true, isFile: false }))
+      .mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
     mockRepo.findMissingBooksByFolderPath.mockResolvedValue([{ id: 80, libraryId: 7, libraryFolderId: 30, folderPath: '/books/gone' } as any]);
     mockRepo.findBookFilesByBookId.mockResolvedValue([
@@ -705,14 +708,41 @@ describe('handleCreate — directory (folder restoration)', () => {
 // ── handleCreate — move detection (inode-based) ─────────────────────────────
 
 describe('handleCreate — move detection', () => {
-  it('detects a moved file via inode match and updates paths', async () => {
-    const fileStat = makeFileStat({ ino: 4000n, size: 70000 });
-    // First call: stat for the new path; second call: stat for the old path (should not exist)
-    mockStat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(new Error('ENOENT'));
+  beforeEach(() => mockFingerprint.mockResolvedValue('move-hash'));
+
+  it('does not restore an unrelated book when a watcher event reuses its inode', async () => {
+    mockStat.mockResolvedValueOnce(makeFileStat({ ino: 404n })).mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     mockRepo.findBookFileByAbsolutePath.mockResolvedValue(null);
     mockRepo.findMissingBookByFolderPath.mockResolvedValue(null);
     mockRepo.findBookFileWithContextByIno.mockResolvedValue({
-      file: { id: 50, bookId: 30, sizeBytes: 70000, mtime: new Date('2024-01-01'), absolutePath: '/books/OldAuthor/book.epub' },
+      file: { id: 249, bookId: 249, absolutePath: '/books/AI.epub', sizeBytes: 12345, mtime: new Date('2024-01-01'), fileHash: 'old-book-hash' },
+      libraryId: 2,
+      folderPath: '/books/AI.epub',
+      libraryFolderPath: '/books',
+      bookStatus: 'missing',
+    } as any);
+    const result = await makeService().handleCreate('/books/Guitar.epub');
+    expect(result).toEqual({ type: 'scan-required', scope: 'file' });
+    expect(mockRepo.updateBookFile).not.toHaveBeenCalled();
+    expect(mockRepo.updateBookFolderPath).not.toHaveBeenCalled();
+    expect(mockRepo.markBooksAsPresent).not.toHaveBeenCalled();
+  });
+
+  it('detects a moved file via inode match and updates paths', async () => {
+    const fileStat = makeFileStat({ ino: 4000n, size: 70000 });
+    // First call: stat for the new path; second call: stat for the old path (should not exist)
+    mockStat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    mockRepo.findBookFileByAbsolutePath.mockResolvedValue(null);
+    mockRepo.findMissingBookByFolderPath.mockResolvedValue(null);
+    mockRepo.findBookFileWithContextByIno.mockResolvedValue({
+      file: {
+        id: 50,
+        bookId: 30,
+        absolutePath: '/books/OldAuthor/book.epub',
+        sizeBytes: 70000,
+        mtime: new Date('2024-01-01'),
+        fileHash: 'move-hash',
+      },
       libraryId: 2,
       folderPath: '/books/OldAuthor',
       libraryFolderPath: '/books',
@@ -736,7 +766,7 @@ describe('handleCreate — move detection', () => {
     mockRepo.findBookFileByAbsolutePath.mockResolvedValue(null);
     mockRepo.findMissingBookByFolderPath.mockResolvedValue(null);
     mockRepo.findBookFileWithContextByIno.mockResolvedValue({
-      file: { id: 50, bookId: 30, absolutePath: '/books/Author/book.epub' },
+      file: { id: 50, bookId: 30, absolutePath: '/books/Author/book.epub', sizeBytes: 70000, mtime: new Date('2024-01-01'), fileHash: 'move-hash' },
       libraryId: 2,
       folderPath: '/books/Author',
       libraryFolderPath: '/books',
@@ -752,11 +782,19 @@ describe('handleCreate — move detection', () => {
   it('does not update folderPath when folder did not change', async () => {
     const fileStat = makeFileStat({ ino: 4000n, size: 70000 });
     // First call: stat for the new path; second call: stat for the old path (should not exist)
-    mockStat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(new Error('ENOENT'));
+    mockStat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     mockRepo.findBookFileByAbsolutePath.mockResolvedValue(null);
     mockRepo.findMissingBookByFolderPath.mockResolvedValue(null);
     mockRepo.findBookFileWithContextByIno.mockResolvedValue({
-      file: { id: 50, bookId: 30, absolutePath: '/books/Author/old.epub', relPath: 'Author/old.epub' },
+      file: {
+        id: 50,
+        bookId: 30,
+        absolutePath: '/books/Author/old.epub',
+        relPath: 'Author/old.epub',
+        sizeBytes: 70000,
+        mtime: new Date('2024-01-01'),
+        fileHash: 'move-hash',
+      },
       libraryId: 2,
       folderPath: '/books/Author',
       libraryFolderPath: '/books',
@@ -778,7 +816,7 @@ describe('handleCreate — move detection', () => {
     mockRepo.findBookFileByAbsolutePath.mockResolvedValue(null);
     mockRepo.findMissingBookByFolderPath.mockResolvedValue(null);
     mockRepo.findBookFileWithContextByIno.mockResolvedValue({
-      file: { id: 51, bookId: 31, absolutePath: oldPath },
+      file: { id: 51, bookId: 31, absolutePath: oldPath, sizeBytes: 70000, mtime: new Date('2024-01-01'), fileHash: 'move-hash' },
       libraryId: 2,
       folderPath: '/books/Author',
       libraryFolderPath: '/books',
@@ -795,11 +833,11 @@ describe('handleCreate — move detection', () => {
   it('handles root-level file rename (folderPath equals old absolutePath)', async () => {
     const fileStat = makeFileStat({ ino: 5000n });
     // First call: stat for the new path; second call: stat for the old path (should not exist)
-    mockStat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(new Error('ENOENT'));
+    mockStat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     mockRepo.findBookFileByAbsolutePath.mockResolvedValue(null);
     mockRepo.findMissingBookByFolderPath.mockResolvedValue(null);
     mockRepo.findBookFileWithContextByIno.mockResolvedValue({
-      file: { id: 60, bookId: 40, sizeBytes: 12345, mtime: new Date('2024-01-01'), absolutePath: '/books/old.epub' },
+      file: { id: 60, bookId: 40, absolutePath: '/books/old.epub', sizeBytes: 12345, mtime: new Date('2024-01-01'), fileHash: 'move-hash' },
       libraryId: 3,
       folderPath: '/books/old.epub',
       libraryFolderPath: '/books',
@@ -814,12 +852,12 @@ describe('handleCreate — move detection', () => {
 
   it('keeps folderPath equal to the moved file path in book_per_file mode', async () => {
     const fileStat = makeFileStat({ ino: 5001n });
-    mockStat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(new Error('ENOENT'));
+    mockStat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     mockRepo.findBookFileByAbsolutePath.mockResolvedValue(null);
     mockRepo.findMissingBookByFolderPath.mockResolvedValue(null);
     mockRepo.findLibrarySettings.mockResolvedValue({ organizationMode: 'book_per_file', formatPriority: ['epub'] } as any);
     mockRepo.findBookFileWithContextByIno.mockResolvedValue({
-      file: { id: 61, bookId: 41, sizeBytes: 12345, mtime: new Date('2024-01-01'), absolutePath: '/books/old.epub' },
+      file: { id: 61, bookId: 41, absolutePath: '/books/old.epub', sizeBytes: 12345, mtime: new Date('2024-01-01'), fileHash: 'move-hash' },
       libraryId: 3,
       folderPath: '/books/old.epub',
       libraryFolderPath: '/books',
@@ -848,16 +886,25 @@ describe('handleCreate — move detection', () => {
 // ── handleCreate — directory move detection ─────────────────────────────────
 
 describe('handleCreate — directory move detection', () => {
+  beforeEach(() => mockFingerprint.mockResolvedValue('move-hash'));
+
   it('detects moved books in a renamed directory via inode matching', async () => {
     mockStat
       .mockResolvedValueOnce(makeFileStat({ isDirectory: true, isFile: false }))
       .mockResolvedValueOnce(makeFileStat({ ino: 6000n, size: 90000 }))
-      .mockRejectedValueOnce(new Error('ENOENT')); // old path no longer exists
+      .mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })); // old path no longer exists
 
     mockRepo.findMissingBooksByFolderPath.mockResolvedValue([]);
     mockReaddir.mockResolvedValue([{ isFile: () => true, name: 'book.epub', parentPath: '/books/NewAuthor' }] as any);
     mockRepo.findBookFileWithContextByIno.mockResolvedValue({
-      file: { id: 70, bookId: 50, sizeBytes: 90000, mtime: new Date('2024-01-01'), absolutePath: '/books/OldAuthor/book.epub' },
+      file: {
+        id: 70,
+        bookId: 50,
+        absolutePath: '/books/OldAuthor/book.epub',
+        sizeBytes: 90000,
+        mtime: new Date('2024-01-01'),
+        fileHash: 'move-hash',
+      },
       libraryId: 4,
       folderPath: '/books/OldAuthor',
       libraryFolderPath: '/books',
@@ -944,7 +991,7 @@ describe('reconcileMissingBooks', () => {
     mockRepo.findBookFilesByBookId.mockResolvedValue([
       { id: 301, absolutePath: '/books/still-gone/book.epub', bookId: 51, role: 'content', format: 'epub', sizeBytes: 1000 } as any,
     ]);
-    mockStat.mockRejectedValue(new Error('ENOENT'));
+    mockStat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
     const results = await makeService().reconcileMissingBooks([2]);
 
@@ -980,7 +1027,7 @@ describe('reconcileMissingBooks', () => {
     mockRepo.replaceDuplicateBookWithMovedBook.mockResolvedValue({ bookId: 52, libraryId: 7, duplicateBookId: 80 });
     mockStat.mockImplementation((path) => {
       if (path === destinationPath) return Promise.resolve(makeFileStat());
-      return Promise.reject(new Error('ENOENT'));
+      return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     });
 
     const results = await makeService().reconcileMissingBooks([2]);
@@ -1023,7 +1070,9 @@ describe('a new file that only reuses a deleted inode', () => {
     }) as any;
 
   const createFile = async (stats: { size?: number; mtime?: Date }, path = '/books/Added/new.epub') => {
-    mockStat.mockResolvedValueOnce(makeFileStat({ ino: 4000n, size: 70000, ...stats })).mockRejectedValue(new Error('ENOENT'));
+    mockStat
+      .mockResolvedValueOnce(makeFileStat({ ino: 4000n, size: 70000, ...stats }))
+      .mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
     mockRepo.findBookFileByAbsolutePath.mockResolvedValue(null);
     mockRepo.findMissingBookByFolderPath.mockResolvedValue(null);
     return makeService().handleCreate(path);

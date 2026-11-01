@@ -9,6 +9,7 @@ import { audioBookPercentageAt, compareBookFilePaths, remapAudioBookPosition, ty
 import { preferredAudioVersion } from '../../common/utils/audiobook-chapters.utils';
 import { compareAudioTracks } from '../../common/utils/book-media.utils';
 import { isInsideRoot } from '../../common/utils/file-move.utils';
+import { isSameMovedFile } from './lib/move-identity';
 import { pathsReferToSameEntry } from '../../common/utils/path-identity.utils';
 import { selectPrimaryFileKeepingCurrent } from '../../common/utils/primary-file-selection.utils';
 import { SelfWriteRegistry } from '../../common/services/self-write-registry.service';
@@ -44,7 +45,6 @@ import { realpath, readdir, stat } from 'fs/promises';
 
 import { classifyFile, DEFAULT_FORMAT_PRIORITY, FileRole, isAudioFormat } from './lib/classify';
 import { createFileHasher, type FileHasher } from './lib/file-hasher';
-import { isRecordedFile } from './lib/recorded-file';
 import { computeFileHash } from './lib/hash';
 import { IndexedMap } from './lib/indexed-map';
 import { waitForStability } from '../../common/utils/fs-stability.utils';
@@ -2786,7 +2786,10 @@ export class ScannerService implements OnApplicationBootstrap {
       if (byPath) candidateOwnedBookIds.add(byPath.bookId);
       if (file.ino !== 0n) {
         const byIno = fileByIno.get(file.ino);
-        if (byIno) candidateOwnedBookIds.add(byIno.bookId);
+        const recorded = byIno && { ...byIno, fileHash: fileByPath.get(byIno.absolutePath)?.fileHash ?? null };
+        if (byIno && recorded && (await isSameMovedFile(file, recorded, hashFile))) {
+          candidateOwnedBookIds.add(byIno.bookId);
+        }
       }
     }
 
@@ -2928,9 +2931,8 @@ export class ScannerService implements OnApplicationBootstrap {
     for (const file of contentFiles) {
       if (file.ino === 0n) continue;
       const byIno = fileByIno.get(file.ino);
-      if (!byIno || byIno.absolutePath === file.absolutePath) continue;
-      const recorded = { ...byIno, fileHash: fileByPath.get(byIno.absolutePath)?.fileHash ?? null };
-      if (!(await isRecordedFile(recorded, file, hashFile))) continue;
+      const recorded = byIno && { ...byIno, fileHash: fileByPath.get(byIno.absolutePath)?.fileHash ?? null };
+      if (!byIno || !recorded || !(await isSameMovedFile(file, recorded, hashFile))) continue;
       sourceBookId = byIno.bookId;
       break;
     }
@@ -3091,8 +3093,7 @@ export class ScannerService implements OnApplicationBootstrap {
       for (const file of contentFiles) {
         if (file.ino === 0n) continue;
         const byIno = await this.scannerRepo.findMissingBookFileWithContextByIno(file.ino);
-        if (!byIno || (await this.pathExistsAsDistinctEntry(byIno.file.absolutePath, file.absolutePath))) continue;
-        if (!(await isRecordedFile(byIno.file, file, hashFile))) continue;
+        if (!byIno || !(await isSameMovedFile(file, byIno.file, hashFile))) continue;
         sourceBookId = byIno.file.bookId;
         sourceLibraryId = byIno.libraryId;
         break;
@@ -3102,9 +3103,7 @@ export class ScannerService implements OnApplicationBootstrap {
         for (const file of contentFiles) {
           if (file.ino === 0n) continue;
           const byIno = await this.scannerRepo.findBookFileWithContextByIno(file.ino);
-          if (!byIno || byIno.file.absolutePath === file.absolutePath) continue;
-          if (await this.fileExistsAsDistinctEntry(byIno.file.absolutePath, file.absolutePath)) continue;
-          if (!(await isRecordedFile(byIno.file, file, hashFile))) continue;
+          if (!byIno || !(await isSameMovedFile(file, byIno.file, hashFile))) continue;
           sourceBookId = byIno.file.bookId;
           sourceLibraryId = byIno.libraryId;
           break;
@@ -3289,7 +3288,20 @@ export class ScannerService implements OnApplicationBootstrap {
     let mediaOverlayAvailable = byPath.mediaOverlayAvailable;
     let mediaOverlayCheckedAt = byPath.mediaOverlayCheckedAt;
 
-    if (sizeUnchanged && mtimeUnchanged && inoUnchanged && relPathUnchanged && !reassigned && sortOrderUnchanged && roleUnchanged) {
+    await waitForStability(fileStat.absolutePath, fileStat.mtime.getTime());
+    let fileHash: string;
+    try {
+      fileHash = await hashFile(fileStat.absolutePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'EACCES') {
+        return { isNew: false, reassigned: false, changed: false, fileId: byPath.id };
+      }
+      throw err;
+    }
+    const hashChanged = fileHash !== byPath.fileHash;
+
+    if (sizeUnchanged && mtimeUnchanged && inoUnchanged && relPathUnchanged && !reassigned && sortOrderUnchanged && roleUnchanged && !hashChanged) {
       if (format?.toLowerCase() === 'epub' && byPath.mediaOverlayCheckedAt == null) {
         const mediaOverlayFields = await this.inspectMediaOverlayFields(fileStat.absolutePath, format);
         await this.scannerRepo.updateBookFile(byPath.id, mediaOverlayFields);
@@ -3302,17 +3314,14 @@ export class ScannerService implements OnApplicationBootstrap {
       return { isNew: false, reassigned: false, changed: false, fileId: byPath.id };
     }
 
-    await waitForStability(fileStat.absolutePath, fileStat.mtime.getTime());
-
     const mediaOverlayFields: Partial<EpubMediaOverlayColumnFields> =
-      !sizeUnchanged || !mtimeUnchanged || reassigned ? await this.inspectMediaOverlayFields(fileStat.absolutePath, format) : {};
+      !sizeUnchanged || !mtimeUnchanged || hashChanged || reassigned ? await this.inspectMediaOverlayFields(fileStat.absolutePath, format) : {};
     if ('mediaOverlayCheckedAt' in mediaOverlayFields) {
       mediaOverlayAvailable = mediaOverlayFields.mediaOverlayAvailable === true;
       mediaOverlayCheckedAt = mediaOverlayFields.mediaOverlayCheckedAt ?? null;
     }
 
-    const fileHash = !sizeUnchanged || !mtimeUnchanged ? await hashFile(fileStat.absolutePath) : byPath.fileHash;
-    if (!sizeUnchanged || !mtimeUnchanged || !inoUnchanged || !relPathUnchanged || reassigned || !roleUnchanged) {
+    if (hashChanged || !sizeUnchanged || !mtimeUnchanged || !inoUnchanged || !relPathUnchanged || reassigned || !roleUnchanged) {
       await this.scannerRepo.updateBookFile(byPath.id, {
         fileHash,
         ...(reassigned && { bookId }),
@@ -3361,7 +3370,7 @@ export class ScannerService implements OnApplicationBootstrap {
     return {
       isNew: false,
       reassigned,
-      changed: !sizeUnchanged || !mtimeUnchanged || !roleUnchanged,
+      changed: hashChanged || !sizeUnchanged || !mtimeUnchanged || !roleUnchanged,
       pathChanged: !relPathUnchanged,
       fileId: byPath.id,
       previousBookId,
@@ -3384,10 +3393,11 @@ export class ScannerService implements OnApplicationBootstrap {
     if (!byIno) return null;
 
     const oldAbsolutePath = byIno.absolutePath;
-    if (await this.pathExistsAsDistinctEntry(oldAbsolutePath, fileStat.absolutePath)) return null;
-    // Inside one book the inode is taken on its own, so a file edited as it was renamed keeps its record.
     const recorded = { ...byIno, fileHash: fileByPath.get(oldAbsolutePath)?.fileHash ?? null };
-    if (byIno.bookId !== bookId && !(await isRecordedFile(recorded, fileStat, hashFile))) return null;
+    // Inside one book the inode is taken on its own, so a file edited as it was renamed keeps its record.
+    if (byIno.bookId === bookId) {
+      if (await this.pathExistsAsDistinctEntry(oldAbsolutePath, fileStat.absolutePath)) return null;
+    } else if (!(await isSameMovedFile(fileStat, recorded, hashFile))) return null;
     const sizeUnchanged = fileStat.sizeBytes === byIno.sizeBytes;
     const mtimeUnchanged = fileStat.mtime.getTime() === byIno.mtime?.getTime();
     const mediaOverlayFields = await this.inspectMediaOverlayFields(fileStat.absolutePath, format);
@@ -3460,8 +3470,9 @@ export class ScannerService implements OnApplicationBootstrap {
     ) {
       return null;
     }
-    if (await this.pathExistsAsDistinctEntry(globalByIno.file.absolutePath, fileStat.absolutePath)) return null;
-    if (globalByIno.file.bookId !== bookId && !(await isRecordedFile(globalByIno.file, fileStat, hashFile))) return null;
+    if (globalByIno.file.bookId === bookId) {
+      if (await this.pathExistsAsDistinctEntry(globalByIno.file.absolutePath, fileStat.absolutePath)) return null;
+    } else if (!(await isSameMovedFile(fileStat, globalByIno.file, hashFile))) return null;
 
     const oldAbsolutePath = globalByIno.file.absolutePath;
     const sizeUnchanged = fileStat.sizeBytes === globalByIno.file.sizeBytes;

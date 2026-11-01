@@ -10,8 +10,7 @@ import { BookConsolidationService } from '../book-consolidation/book-consolidati
 import { BookCoverStore } from '../book-cover-store/book-cover-store.service';
 import { CoverSlotReconciler } from '../metadata/cover-slot-reconciler.service';
 import { classifyFile, DEFAULT_FORMAT_PRIORITY } from './lib/classify';
-import { computeFileHash } from './lib/hash';
-import { isRecordedFile } from './lib/recorded-file';
+import { isSameMovedFile } from './lib/move-identity';
 import { ScannerRepository } from './scanner.repository';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
 
@@ -423,23 +422,6 @@ export class FileEventProcessorService {
 
     const { file, libraryId: rowLibraryId, folderPath: oldFolderPath, libraryFolderPath } = match;
 
-    // Partial move guard - for multi-file books, verify the old file is
-    // actually gone before reassigning. During a folder move, multiple events fire
-    // and some files may not have been unlinked yet.
-    let oldFileStillExists = await stat(file.absolutePath).then(
-      (s) => s.isFile(),
-      () => false,
-    );
-    if (oldFileStillExists && (await pathsReferToSameEntry(file.absolutePath, newAbsolutePath))) {
-      oldFileStillExists = false;
-    }
-    if (oldFileStillExists) {
-      this.logger.log(
-        `[scanner.file_event.move] [end] libraryId=${rowLibraryId} bookId=${file.bookId} from="${sanitizeLogValue(file.absolutePath)}" to="${sanitizeLogValue(newAbsolutePath)}" action=skip_old_still_exists - old file still exists, deferring to scan`,
-      );
-      return { type: 'noop' };
-    }
-
     const settings = await this.scannerRepo.findLibrarySettings(rowLibraryId);
     const newFolderPath =
       settings?.organizationMode === 'book_per_file'
@@ -447,6 +429,19 @@ export class FileEventProcessorService {
         : dirname(newAbsolutePath) === libraryFolderPath
           ? newAbsolutePath
           : dirname(newAbsolutePath);
+    // Inside one book folder the inode is taken on its own, so a file edited as it was renamed keeps its record.
+    // Either way the old file must be gone: during a folder move some files may not have been unlinked yet.
+    const isMove =
+      newFolderPath === oldFolderPath
+        ? !(await this.fileExistsAsDistinctEntry(file.absolutePath, newAbsolutePath))
+        : await isSameMovedFile({ absolutePath: newAbsolutePath, ...this.statToFileInfo(fileStat) }, file);
+    if (!isMove) {
+      this.logger.log(
+        `[scanner.file_event.move] [end] libraryId=${rowLibraryId} bookId=${file.bookId} from="${sanitizeLogValue(file.absolutePath)}" to="${sanitizeLogValue(newAbsolutePath)}" action=skip_not_same_file - old file still exists or the inode was reused`,
+      );
+      return { type: 'noop' };
+    }
+
     if (newFolderPath !== oldFolderPath) {
       const targetBooks = await this.scannerRepo.findBooksByFolderPath(newFolderPath, rowLibraryId);
       const hasFolderCollision = targetBooks.some((book) => book.id !== file.bookId && book.folderPath === newFolderPath);
@@ -456,15 +451,6 @@ export class FileEventProcessorService {
         );
         return { type: 'noop' };
       }
-    }
-
-    // Inside one book folder the inode is taken on its own, so a file edited as it was renamed keeps its record.
-    const found = { absolutePath: newAbsolutePath, sizeBytes: Number(fileStat.size), mtime: fileStat.mtime };
-    if (newFolderPath !== oldFolderPath && !(await isRecordedFile(file, found, computeFileHash))) {
-      this.logger.log(
-        `[scanner.file_event.move] [end] libraryId=${rowLibraryId} bookId=${file.bookId} from="${sanitizeLogValue(file.absolutePath)}" to="${sanitizeLogValue(newAbsolutePath)}" action=skip_reused_inode - same inode but not the same file`,
-      );
-      return { type: 'noop' };
     }
 
     const { format } = classifyFile(newAbsolutePath);
@@ -491,6 +477,12 @@ export class FileEventProcessorService {
       `[scanner.file_event.move] [end] libraryId=${rowLibraryId} bookId=${file.bookId} from="${sanitizeLogValue(file.absolutePath)}" to="${sanitizeLogValue(newAbsolutePath)}" - moved file detected`,
     );
     return { type: 'book-moved', libraryId: rowLibraryId, bookIds: [file.bookId], previousRelPaths: new Map([[file.bookId, file.relPath]]) };
+  }
+
+  private async fileExistsAsDistinctEntry(existingPath: string, candidatePath: string): Promise<boolean> {
+    const existingStat = await stat(existingPath).catch(() => null);
+    if (!existingStat?.isFile()) return false;
+    return !(await pathsReferToSameEntry(existingPath, candidatePath));
   }
 
   private statToFileInfo(s: FsStat): { ino: bigint; sizeBytes: number; mtime: Date } {
