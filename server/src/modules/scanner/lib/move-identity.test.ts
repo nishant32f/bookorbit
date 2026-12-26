@@ -41,18 +41,12 @@ it('rejects a move when the old file still exists', async () => {
   expect(await isSameMovedFile(current, previous)).toBe(false);
 });
 
-it.each(['size', 'hash'] as const)('rejects missing identity evidence: %s', async (field) => {
+it.each(['size', 'mtime', 'hash'] as const)('rejects missing identity evidence: %s', async (field) => {
   const { current, previous } = await movedFile();
   if (field === 'size') previous.sizeBytes += 1;
+  if (field === 'mtime') previous.mtime = new Date(0);
   if (field === 'hash') previous.fileHash = '';
   expect(await isSameMovedFile(current, previous)).toBe(false);
-});
-
-it('preserves a moved file whose modification time changed but whose content did not', async () => {
-  const { current, previous } = await movedFile();
-  const touched = new Date(previous.mtime.getTime() + 60_000);
-  await utimes(current.absolutePath, touched, touched);
-  expect(await isSameMovedFile({ ...current, mtime: touched }, { ...previous })).toBe(true);
 });
 
 it('rejects a file that disappears during verification', async () => {

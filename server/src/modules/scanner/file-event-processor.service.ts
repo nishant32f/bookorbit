@@ -3,7 +3,6 @@ import { readdir, stat } from 'fs/promises';
 import type { BigIntStats } from 'fs';
 import { dirname, join, relative } from 'path';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
-import { pathsReferToSameEntry } from '../../common/utils/path-identity.utils';
 import { selectPrimaryFile } from '../../common/utils/primary-file-selection.utils';
 
 import { BookConsolidationService } from '../book-consolidation/book-consolidation.service';
@@ -429,13 +428,8 @@ export class FileEventProcessorService {
         : dirname(newAbsolutePath) === libraryFolderPath
           ? newAbsolutePath
           : dirname(newAbsolutePath);
-    // Inside one book folder the inode is taken on its own, so a file edited as it was renamed keeps its record.
-    // Either way the old file must be gone: during a folder move some files may not have been unlinked yet.
-    const isMove =
-      newFolderPath === oldFolderPath
-        ? !(await this.fileExistsAsDistinctEntry(file.absolutePath, newAbsolutePath))
-        : await isSameMovedFile({ absolutePath: newAbsolutePath, ...this.statToFileInfo(fileStat) }, file);
-    if (!isMove) {
+    // The old file must also be gone: during a folder move some files may not have been unlinked yet.
+    if (!(await isSameMovedFile({ absolutePath: newAbsolutePath, ...this.statToFileInfo(fileStat) }, file))) {
       this.logger.log(
         `[scanner.file_event.move] [end] libraryId=${rowLibraryId} bookId=${file.bookId} from="${sanitizeLogValue(file.absolutePath)}" to="${sanitizeLogValue(newAbsolutePath)}" action=skip_not_same_file - old file still exists or the inode was reused`,
       );
@@ -477,12 +471,6 @@ export class FileEventProcessorService {
       `[scanner.file_event.move] [end] libraryId=${rowLibraryId} bookId=${file.bookId} from="${sanitizeLogValue(file.absolutePath)}" to="${sanitizeLogValue(newAbsolutePath)}" - moved file detected`,
     );
     return { type: 'book-moved', libraryId: rowLibraryId, bookIds: [file.bookId], previousRelPaths: new Map([[file.bookId, file.relPath]]) };
-  }
-
-  private async fileExistsAsDistinctEntry(existingPath: string, candidatePath: string): Promise<boolean> {
-    const existingStat = await stat(existingPath).catch(() => null);
-    if (!existingStat?.isFile()) return false;
-    return !(await pathsReferToSameEntry(existingPath, candidatePath));
   }
 
   private statToFileInfo(s: FsStat): { ino: bigint; sizeBytes: number; mtime: Date } {

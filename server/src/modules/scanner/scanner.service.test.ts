@@ -3905,7 +3905,7 @@ describe('a new file that only reuses a deleted inode', () => {
     expect(repo.createBook).not.toHaveBeenCalled();
   });
 
-  it('keeps the record of a file edited and renamed inside its own book', async () => {
+  it('does not hand a deleted file record to a different file inside the same book', async () => {
     const repo = makeRepo({
       findBooksByLibraryFolder: vi.fn().mockResolvedValue([book(10, '/library/Author/Deleted')]),
       findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([deleted()]),
@@ -3914,8 +3914,8 @@ describe('a new file that only reuses a deleted inode', () => {
 
     await scan(repo, makeCandidate('/library/Author/Deleted', [added({ absolutePath: renamedPath, relPath: 'Author/Deleted/renamed.epub' })]));
 
-    expect(repo.updateBookFile).toHaveBeenCalledWith(21, expect.objectContaining({ absolutePath: renamedPath }));
-    expect(repo.createBookFile).not.toHaveBeenCalled();
+    expect(repo.updateBookFile).not.toHaveBeenCalledWith(21, expect.objectContaining({ absolutePath: renamedPath }));
+    expect(repo.createBookFile).toHaveBeenCalledWith(expect.objectContaining({ bookId: 10, absolutePath: renamedPath }));
   });
 });
 

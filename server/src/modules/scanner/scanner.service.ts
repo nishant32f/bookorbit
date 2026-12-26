@@ -3394,10 +3394,7 @@ export class ScannerService implements OnApplicationBootstrap {
 
     const oldAbsolutePath = byIno.absolutePath;
     const recorded = { ...byIno, fileHash: fileByPath.get(oldAbsolutePath)?.fileHash ?? null };
-    // Inside one book the inode is taken on its own, so a file edited as it was renamed keeps its record.
-    if (byIno.bookId === bookId) {
-      if (await this.pathExistsAsDistinctEntry(oldAbsolutePath, fileStat.absolutePath)) return null;
-    } else if (!(await isSameMovedFile(fileStat, recorded, hashFile))) return null;
+    if (!(await isSameMovedFile(fileStat, recorded, hashFile))) return null;
     const sizeUnchanged = fileStat.sizeBytes === byIno.sizeBytes;
     const mtimeUnchanged = fileStat.mtime.getTime() === byIno.mtime?.getTime();
     const mediaOverlayFields = await this.inspectMediaOverlayFields(fileStat.absolutePath, format);
@@ -3470,9 +3467,7 @@ export class ScannerService implements OnApplicationBootstrap {
     ) {
       return null;
     }
-    if (globalByIno.file.bookId === bookId) {
-      if (await this.pathExistsAsDistinctEntry(globalByIno.file.absolutePath, fileStat.absolutePath)) return null;
-    } else if (!(await isSameMovedFile(fileStat, globalByIno.file, hashFile))) return null;
+    if (!(await isSameMovedFile(fileStat, globalByIno.file, hashFile))) return null;
 
     const oldAbsolutePath = globalByIno.file.absolutePath;
     const sizeUnchanged = fileStat.sizeBytes === globalByIno.file.sizeBytes;

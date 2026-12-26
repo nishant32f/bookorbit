@@ -1097,29 +1097,32 @@ describe('a new file that only reuses a deleted inode', () => {
     expect(mockRepo.updateBookFile).not.toHaveBeenCalled();
   });
 
-  it('follows a moved file whose time changed but whose content did not', async () => {
+  it('leaves a file whose time changed to a scan even when its content agrees', async () => {
     mockRepo.findBookFileWithContextByIno.mockResolvedValue(match());
     mockFingerprint.mockResolvedValue('old-content');
 
     const result = await createFile({ mtime: new Date('2025-06-01') });
 
-    expect(result).toMatchObject({ type: 'book-moved', bookIds: [30] });
+    expect(result).toEqual({ type: 'scan-required', scope: 'file' });
+    expect(mockRepo.updateBookFile).not.toHaveBeenCalled();
   });
 
-  it('follows a file edited and renamed inside its own book folder', async () => {
+  it('rejects a reused inode inside the same book folder', async () => {
     mockRepo.findBookFileWithContextByIno.mockResolvedValue(match({}, '/books/Author'));
 
     const result = await createFile({ size: 90000, mtime: new Date('2025-06-01') }, '/books/Author/new.epub');
 
-    expect(result).toMatchObject({ type: 'book-moved', bookIds: [30] });
+    expect(result).toEqual({ type: 'scan-required', scope: 'file' });
+    expect(mockRepo.updateBookFile).not.toHaveBeenCalled();
   });
 
   describe("when the file's own event records the path first", () => {
     const createDirectory = () => {
       mockStat
         .mockResolvedValueOnce(makeFileStat({ isDirectory: true, isFile: false }))
-        .mockResolvedValueOnce(makeFileStat({ ino: 4000n, size: 90000 }))
-        .mockRejectedValue(new Error('ENOENT'));
+        .mockResolvedValueOnce(makeFileStat({ ino: 4000n, size: 70000 }))
+        .mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      mockFingerprint.mockResolvedValue('old-content');
       mockRepo.findMissingBooksByFolderPath.mockResolvedValue([]);
       mockReaddir.mockResolvedValue([{ isFile: () => true, name: 'new.epub', parentPath: '/books/Author' }] as any);
       mockRepo.findBookFileWithContextByIno.mockResolvedValue(match({}, '/books/Author'));
