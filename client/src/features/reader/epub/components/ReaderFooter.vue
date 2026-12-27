@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { ChevronLeft, ChevronRight, ChevronsUpDown } from 'lucide-vue-next'
+import { ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { ChevronLeft, ChevronRight, ChevronsUpDown } from '@lucide/vue'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   fraction: number
@@ -11,6 +14,7 @@ const props = defineProps<{
   chapterStartFraction: number
   chapterEndFraction: number
   locationTotal: number
+  navigationLocked?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -24,17 +28,23 @@ const goToValue = ref('')
 const goToInputRef = ref<HTMLInputElement | null>(null)
 
 function onSeek(e: Event) {
+  if (props.navigationLocked) return
   const input = e.target as HTMLInputElement
   emit('seek', Number(input.value))
 }
 
 function handlePercentageClick() {
+  if (props.navigationLocked) return
   showGoToInput.value = true
   goToValue.value = ''
   setTimeout(() => goToInputRef.value?.focus(), 0)
 }
 
 function handleGoToSubmit() {
+  if (props.navigationLocked) {
+    showGoToInput.value = false
+    return
+  }
   const raw = goToValue.value.trim()
   if (!raw) {
     showGoToInput.value = false
@@ -66,19 +76,32 @@ function handleGoToKeydown(e: KeyboardEvent) {
 function handleGoToBlur() {
   showGoToInput.value = false
 }
+
+watch(
+  () => props.navigationLocked,
+  (locked) => {
+    if (locked) showGoToInput.value = false
+  },
+)
 </script>
 
 <template>
   <footer
-    class="fixed bottom-0 left-0 right-0 h-10 sm:h-11 z-50 flex items-center gap-2 px-2 sm:gap-3 sm:px-4 bg-background/90 backdrop-blur-md border-t border-border"
+    class="absolute inset-x-0 bottom-0 h-10 sm:h-11 z-50 flex items-center gap-2 px-2 sm:gap-3 sm:px-4 bg-background/90 backdrop-blur-md border-t border-border"
   >
     <Tooltip>
       <TooltipTrigger as-child>
-        <button type="button" aria-label="Previous section" class="viewer-btn" :disabled="sectionIndex === 0" @click="emit('prevSection')">
+        <button
+          type="button"
+          :aria-label="t('reader.footer.previousSection')"
+          class="viewer-btn"
+          :disabled="sectionIndex === 0 || !!props.navigationLocked"
+          @click="emit('prevSection')"
+        >
           <ChevronLeft :size="18" />
         </button>
       </TooltipTrigger>
-      <TooltipContent>Previous section</TooltipContent>
+      <TooltipContent>{{ t('reader.footer.previousSection') }}</TooltipContent>
     </Tooltip>
 
     <div class="relative flex-1 flex items-center h-6">
@@ -99,8 +122,9 @@ function handleGoToBlur() {
         max="1"
         step="0.001"
         :value="fraction"
+        :disabled="!!props.navigationLocked"
         @input="onSeek"
-        class="w-full h-1 rounded-full appearance-none cursor-pointer relative z-10"
+        class="w-full h-1 rounded-full appearance-none relative z-10 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
         :style="{
           accentColor: 'var(--primary)',
           background: `linear-gradient(to right, var(--primary) ${fraction * 100}%, var(--border) ${fraction * 100}%)`,
@@ -120,8 +144,8 @@ function handleGoToBlur() {
         ref="goToInputRef"
         v-model="goToValue"
         type="text"
-        placeholder="45 or p123"
-        class="w-24 h-8 text-sm tabular-nums text-center bg-muted border border-border rounded px-2 py-1 text-foreground outline-none focus:ring-1 focus:ring-primary"
+        :placeholder="t('reader.footer.goToPlaceholder')"
+        class="w-24 h-8 text-sm tabular-nums text-center bg-muted border border-border rounded-xs px-2 py-1 text-foreground outline-none focus:ring-1 focus:ring-primary"
         @keydown.enter="handleGoToSubmit"
         @keydown="handleGoToKeydown"
         @blur="handleGoToBlur"
@@ -132,16 +156,17 @@ function handleGoToBlur() {
         <TooltipTrigger as-child>
           <button
             type="button"
-            aria-label="Jump to location"
-            class="h-8 px-2 rounded-md border border-transparent hover:border-border text-xs tabular-nums shrink-0 min-w-18 text-center text-muted-foreground hover:text-foreground transition-colors inline-flex items-center justify-center gap-1"
+            :aria-label="t('reader.footer.jumpToLocation')"
+            :disabled="!!props.navigationLocked"
+            class="h-8 px-2 rounded-md border border-transparent hover:border-border text-xs tabular-nums shrink-0 min-w-18 text-center text-muted-foreground hover:text-foreground transition-colors inline-flex items-center justify-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:border-transparent disabled:hover:text-muted-foreground"
             @click="handlePercentageClick"
           >
-            <span class="text-[11px] uppercase tracking-wide">Go</span>
+            <span class="text-[11px] uppercase tracking-wide">{{ t('reader.footer.go') }}</span>
             <span>{{ Math.round(fraction * 100) }}%</span>
             <ChevronsUpDown :size="12" />
           </button>
         </TooltipTrigger>
-        <TooltipContent>Jump to % or page (e.g. 45 or p123)</TooltipContent>
+        <TooltipContent>{{ t('reader.footer.jumpTooltip') }}</TooltipContent>
       </Tooltip>
     </template>
 
@@ -149,15 +174,15 @@ function handleGoToBlur() {
       <TooltipTrigger as-child>
         <button
           type="button"
-          aria-label="Next section"
+          :aria-label="t('reader.footer.nextSection')"
           class="viewer-btn"
-          :disabled="totalSections > 0 && sectionIndex >= totalSections - 1"
+          :disabled="(totalSections > 0 && sectionIndex >= totalSections - 1) || !!props.navigationLocked"
           @click="emit('nextSection')"
         >
           <ChevronRight :size="18" />
         </button>
       </TooltipTrigger>
-      <TooltipContent>Next section</TooltipContent>
+      <TooltipContent>{{ t('reader.footer.nextSection') }}</TooltipContent>
     </Tooltip>
   </footer>
 </template>

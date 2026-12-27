@@ -1,33 +1,26 @@
 import { Logger } from '@nestjs/common';
-import { JwtService } from '@nestjs/jwt';
 import { OnGatewayConnection, OnGatewayDisconnect, WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 
-import type { BookDockSummary } from '@bookorbit/types';
-import { AuthService } from '../auth/auth.service';
+import { rejectSocketConnection } from '../../common/utils/ws-auth.utils';
+import { wsCorsOrigin } from '../../common/utils/ws-cors.utils';
+import { AuthenticatorService } from '../auth/authenticator.service';
 
-@WebSocketGateway({ namespace: '/book-dock', cors: { origin: process.env.CLIENT_URL ?? 'http://localhost:5173' } })
+@WebSocketGateway({ namespace: '/book-dock', cors: { origin: wsCorsOrigin() } })
 export class BookDockGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer() server: Server;
   private readonly logger = new Logger(BookDockGateway.name);
 
-  constructor(
-    private readonly jwtService: JwtService,
-    private readonly authService: AuthService,
-  ) {}
+  constructor(private readonly authenticator: AuthenticatorService) {}
 
   async handleConnection(client: Socket): Promise<void> {
     try {
-      const token = client.handshake.auth?.token as string | undefined;
-      if (!token) throw new Error('No token provided');
-      const payload = this.jwtService.verify<{ sub: number; ver: number }>(token, { algorithms: ['HS256'] });
-      const user = await this.authService.validateUser(payload.sub, payload.ver);
-      if (!user) throw new Error('User not found or token revoked');
+      const user = await this.authenticator.authenticateSocket(client);
       (client.data as Record<string, unknown>).user = user;
       this.logger.debug(`WS connected: user=${user.id} socket=${client.id}`);
     } catch (err) {
       this.logger.warn(`WS rejected: ${(err as Error).message} socket=${client.id}`);
-      client.disconnect();
+      rejectSocketConnection(client, err);
     }
   }
 
@@ -35,7 +28,7 @@ export class BookDockGateway implements OnGatewayConnection, OnGatewayDisconnect
     this.logger.debug(`WS disconnected: socket=${client.id}`);
   }
 
-  emitSummary(summary: BookDockSummary): void {
-    this.server?.emit('book-dock:summary', summary);
+  emitChanged(): void {
+    this.server?.emit('book-dock:changed');
   }
 }

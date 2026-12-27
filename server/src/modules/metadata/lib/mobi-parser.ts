@@ -1,5 +1,10 @@
 import { readFile } from 'fs/promises';
 
+import { splitMetadataIsbn } from '../../../common/text-match/isbn-normalize';
+import { htmlToPlainText } from '../../../common/utils/html-to-text.utils';
+import { type IsbnHit, pickSingleIsbn } from './isbn-detect';
+import { collectMobiIsbnHits } from './mobi-text';
+
 // ── PalmDB / MOBI binary offsets ──────────────────────────────────────────────
 //
 // PalmDB header (file start):
@@ -108,10 +113,6 @@ function exthUint32(records: ExthRecord[], type: number): number | null {
   return rec.data.readUInt32BE(0);
 }
 
-function stripHtml(html: string): string {
-  return html.replace(/<[^>]*>/g, '').trim();
-}
-
 export function parseMobiBuffer(buf: Buffer): MobiParsed {
   const recordOffsets = readRecords(buf);
   if (recordOffsets.length === 0) throw new Error('No records in PalmDB');
@@ -146,7 +147,7 @@ export function parseMobiBuffer(buf: Buffer): MobiParsed {
   const authors = exthStrings(exthRecords, EXTH.AUTHOR);
   const publisher = exthString(exthRecords, EXTH.PUBLISHER);
   const rawDescription = exthString(exthRecords, EXTH.DESCRIPTION);
-  const description = rawDescription ? stripHtml(rawDescription) : null;
+  const description = rawDescription ? htmlToPlainText(rawDescription) : null;
   const isbn = exthString(exthRecords, EXTH.ISBN);
   const tags = exthStrings(exthRecords, EXTH.SUBJECT);
   const publishedDate = exthString(exthRecords, EXTH.PUBLISHED_DATE);
@@ -169,10 +170,27 @@ export function parseMobiBuffer(buf: Buffer): MobiParsed {
   };
 }
 
+/** Parse a MOBI/AZW3 file. With no usable EXTH ISBN, falls back to the one ISBN its text prints, if exactly one. */
 export async function parseMobiFile(absolutePath: string): Promise<MobiParsed | null> {
   try {
     const buf = await readFile(absolutePath);
-    return parseMobiBuffer(buf);
+    const parsed = parseMobiBuffer(buf);
+    const embedded = splitMetadataIsbn(parsed.isbn);
+    if (!embedded.isbn10 && !embedded.isbn13) {
+      const found = pickSingleIsbn(collectMobiIsbnHits(buf, parsed.recordOffsets) ?? []);
+      parsed.isbn = found.isbn13 ?? found.isbn10 ?? parsed.isbn;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** Every ISBN printed in a MOBI/AZW3 file's front and back text, or null when its text cannot be read. */
+export async function readMobiIsbnHits(absolutePath: string): Promise<IsbnHit[] | null> {
+  try {
+    const buf = await readFile(absolutePath);
+    return collectMobiIsbnHits(buf, parseMobiBuffer(buf).recordOffsets);
   } catch {
     return null;
   }

@@ -18,6 +18,7 @@ describe('FileRenameRepository', () => {
       relPath: 'old-folder/Old Title.epub',
       format: 'epub',
       role: 'primary',
+      mediaOverlayAvailable: true,
       libraryFolderId: 20,
       libraryFolderPath: '/library',
       libraryId: 30,
@@ -29,10 +30,11 @@ describe('FileRenameRepository', () => {
       subtitle: 'Book One',
       publisher: 'Ace',
       language: 'en',
+      isbn10: '0441172717',
       isbn13: '9780441172719',
       publishedYear: 1965,
       seriesName: 'Dune',
-      seriesIndex: 1,
+      seriesIndex: '1',
     };
 
     const db = {
@@ -48,6 +50,12 @@ describe('FileRenameRepository', () => {
           innerJoin: vi.fn().mockReturnThis(),
           where: vi.fn().mockReturnThis(),
           orderBy: vi.fn().mockResolvedValue([{ name: 'Frank Herbert' }, { name: 'Brian Herbert' }]),
+        })
+        .mockReturnValueOnce({
+          from: vi.fn().mockReturnThis(),
+          innerJoin: vi.fn().mockReturnThis(),
+          where: vi.fn().mockReturnThis(),
+          orderBy: vi.fn().mockResolvedValue([{ name: 'Simon Vance' }]),
         }),
     };
 
@@ -60,6 +68,7 @@ describe('FileRenameRepository', () => {
         relPath: 'old-folder/Old Title.epub',
         format: 'epub',
         role: 'primary',
+        mediaOverlayAvailable: true,
       },
       libraryId: 30,
       libraryFolderId: 20,
@@ -73,18 +82,20 @@ describe('FileRenameRepository', () => {
         subtitle: 'Book One',
         publisher: 'Ace',
         language: 'en',
+        isbn10: '0441172717',
         isbn13: '9780441172719',
         publishedYear: 1965,
         seriesName: 'Dune',
-        seriesIndex: 1,
+        seriesIndex: '1',
       },
       authors: ['Frank Herbert', 'Brian Herbert'],
+      narrators: ['Simon Vance'],
     });
   });
 
-  it('applyFileRename updates file and book paths in one transaction', async () => {
+  it('updateBookFilePath updates absolutePath and relPath', async () => {
     const setCalls: unknown[] = [];
-    const tx = {
+    const db = {
       update: vi.fn().mockImplementation(() => ({
         set: vi.fn().mockImplementation((values: unknown) => {
           setCalls.push(values);
@@ -92,19 +103,32 @@ describe('FileRenameRepository', () => {
         }),
       })),
     };
+
+    const repo = new FileRenameRepository(db as never);
+
+    await repo.updateBookFilePath(10, '/library/new-folder/Dune.epub', 'new-folder/Dune.epub');
+
+    expect(db.update).toHaveBeenCalledTimes(1);
+    expect(setCalls).toEqual([{ absolutePath: '/library/new-folder/Dune.epub', relPath: 'new-folder/Dune.epub' }]);
+  });
+
+  it('updateBookFolderPath updates folderPath', async () => {
+    const setCalls: unknown[] = [];
     const db = {
-      transaction: vi.fn().mockImplementation(async (callback: (value: unknown) => Promise<unknown>) => callback(tx)),
+      update: vi.fn().mockImplementation(() => ({
+        set: vi.fn().mockImplementation((values: unknown) => {
+          setCalls.push(values);
+          return { where: vi.fn().mockResolvedValue(undefined) };
+        }),
+      })),
     };
 
     const repo = new FileRenameRepository(db as never);
 
-    await repo.applyFileRename(5, 10, '/library/new-folder/Dune.epub', 'new-folder/Dune.epub', '/library/new-folder/Dune.epub');
+    await repo.updateBookFolderPath(5, '/library/new-folder');
 
-    expect(db.transaction).toHaveBeenCalledTimes(1);
-    expect(setCalls).toEqual([
-      { absolutePath: '/library/new-folder/Dune.epub', relPath: 'new-folder/Dune.epub' },
-      { folderPath: '/library/new-folder/Dune.epub' },
-    ]);
+    expect(db.update).toHaveBeenCalledTimes(1);
+    expect(setCalls).toEqual([{ folderPath: '/library/new-folder' }]);
   });
 
   it('applyFolderRename updates every file path and the stored book folder', async () => {
@@ -138,6 +162,55 @@ describe('FileRenameRepository', () => {
       { absolutePath: '/library/Frank Herbert/Dune/cover.jpg', relPath: 'Frank Herbert/Dune/cover.jpg' },
       { folderPath: '/library/Frank Herbert/Dune' },
     ]);
+  });
+
+  it('findFolderOwners maps each held folder to its book, title, and first-listed author', async () => {
+    const db = {
+      select: vi
+        .fn()
+        .mockReturnValueOnce({
+          from: vi.fn().mockReturnThis(),
+          leftJoin: vi.fn().mockReturnThis(),
+          where: vi.fn().mockResolvedValue([
+            { bookId: 99, folderPath: '/library/Frank Herbert/Dune', title: 'Dune' },
+            { bookId: 100, folderPath: '/library/Anonymous/Beowulf', title: null },
+          ]),
+        })
+        .mockReturnValueOnce({
+          from: vi.fn().mockReturnThis(),
+          innerJoin: vi.fn().mockReturnThis(),
+          where: vi.fn().mockReturnThis(),
+          orderBy: vi.fn().mockResolvedValue([
+            { bookId: 99, name: 'Frank Herbert' },
+            { bookId: 99, name: 'Brian Herbert' },
+          ]),
+        }),
+    };
+
+    const repo = new FileRenameRepository(db as never);
+    const owners = await repo.findFolderOwners(3, ['/library/Frank Herbert/Dune', '/library/Anonymous/Beowulf', '/library/Frank Herbert/Dune']);
+
+    expect(owners).toEqual(
+      new Map([
+        ['/library/Frank Herbert/Dune', { bookId: 99, title: 'Dune', primaryAuthor: 'Frank Herbert' }],
+        ['/library/Anonymous/Beowulf', { bookId: 100, title: null, primaryAuthor: null }],
+      ]),
+    );
+  });
+
+  it('findFolderOwners skips the author query when no book holds any of the folders', async () => {
+    const db = {
+      select: vi.fn().mockReturnValueOnce({
+        from: vi.fn().mockReturnThis(),
+        leftJoin: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue([]),
+      }),
+    };
+
+    const repo = new FileRenameRepository(db as never);
+
+    await expect(repo.findFolderOwners(3, ['/library/Frank Herbert/Dune'])).resolves.toEqual(new Map());
+    expect(db.select).toHaveBeenCalledTimes(1);
   });
 
   it('checkPathTakenByOtherBook only flags collisions from other books', async () => {

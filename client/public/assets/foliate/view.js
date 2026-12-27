@@ -6,6 +6,59 @@ import { makeStreamingLoader } from './streaming-loader.js'
 
 const SEARCH_PREFIX = 'foliate-search:'
 
+const toPercent = (fraction) => (typeof fraction === 'number' && Number.isFinite(fraction) ? Math.max(0, Math.min(100, fraction * 100)) : null)
+
+const getElementForNode = (node) => {
+  if (!node) return null
+  if (node.nodeType === 1) return node
+  return node.parentElement ?? null
+}
+
+const getRangePoint = (range) => {
+  if (!range) return null
+  if (range.startContainer?.nodeType === 3) return { node: range.startContainer, offset: range.startOffset }
+  const doc = range.startContainer?.ownerDocument
+  const walker = doc?.createTreeWalker(range.commonAncestorContainer, NodeFilter.SHOW_TEXT)
+  if (walker) {
+    walker.currentNode = range.startContainer.childNodes[range.startOffset] ?? range.startContainer
+    let node = walker.currentNode
+    while (node) {
+      if (node.nodeType === 3 && node.textContent.trim() && range.intersectsNode(node)) return { node, offset: 0 }
+      node = walker.nextNode()
+      if (node && range.comparePoint(node, 0) > 0) break
+    }
+  }
+  if (range.endContainer?.nodeType === 3) return { node: range.endContainer, offset: range.endOffset }
+  return { node: range.startContainer, offset: range.startOffset }
+}
+
+export const getKoboSpanValue = (range) => {
+  if (!range) return null
+  const point = getRangePoint(range)
+  const direct = getElementForNode(point?.node)?.closest?.('.koboSpan[id^="kobo."]')
+  if (direct?.id) return direct.id
+
+  const doc = range.commonAncestorContainer?.ownerDocument ?? getElementForNode(range.commonAncestorContainer)?.ownerDocument
+  const spans = doc?.querySelectorAll?.('.koboSpan[id^="kobo."]') ?? []
+  for (const span of spans) {
+    try {
+      if (range.intersectsNode(span)) return span.id
+    } catch {
+      // Ignore nodes outside this range's document.
+    }
+  }
+  return null
+}
+
+export const getReadingProgressRange = (range) => {
+  const point = getRangePoint(range)
+  if (!point) return null
+  const progressRange = range.cloneRange()
+  progressRange.setStart(point.node, point.offset)
+  progressRange.collapse(true)
+  return progressRange
+}
+
 const isZip = async (file) => {
   const arr = new Uint8Array(await file.slice(0, 4).arrayBuffer())
   return arr[0] === 0x50 && arr[1] === 0x4b && arr[2] === 0x03 && arr[3] === 0x04
@@ -157,13 +210,13 @@ export const makeBook = async (file) => {
  * @param {number} bookId - Book ID for API requests
  * @param {string} baseUrl - API base URL for EPUB endpoints
  * @param {Object} bookInfo - Pre-fetched metadata from /api/v1/epub/{bookId}/info
- * @param {string} [authToken] - Optional authentication token
+ * @param {Function} [fetchFile] - Fetch implementation for EPUB file requests
  * @param {string} [bookType] - Optional book type for alternative format (e.g., 'EPUB')
  * @param {number|null} [fileId] - Optional specific file ID (for books with multiple epub files)
  * @returns {Promise<EPUB>} Initialized EPUB book object
  */
-export const makeStreamingBook = async (bookId, baseUrl, bookInfo, authToken = null, bookType = null, fileId = null) => {
-  const loader = makeStreamingLoader(bookId, baseUrl, bookInfo, authToken, bookType, fileId)
+export const makeStreamingBook = async (bookId, baseUrl, bookInfo, fetchFile = fetch, bookType = null, fileId = null) => {
+  const loader = makeStreamingLoader(bookId, baseUrl, bookInfo, fetchFile, bookType, fileId)
   const { EPUB } = await import('./epub.js')
   return new EPUB(loader).init()
 }
@@ -271,6 +324,13 @@ const languageInfo = (lang) => {
   }
 }
 
+/** Whether the reader holds a non-empty text selection in any loaded section. */
+export const holdsTextSelection = (renderer) =>
+  (renderer?.getContents?.() ?? []).some(({ doc }) => {
+    const selection = doc?.defaultView?.getSelection?.()
+    return Boolean(selection && selection.rangeCount > 0 && !selection.isCollapsed)
+  })
+
 export class View extends HTMLElement {
   #root = this.attachShadow({ mode: 'closed' })
   #sectionProgress
@@ -338,13 +398,19 @@ export class View extends HTMLElement {
       let lastActive
       this.mediaOverlay.addEventListener('highlight', (e) => {
         const resolved = this.resolveNavigation(e.detail.text)
-        this.renderer.goTo(resolved).then(() => {
-          const { doc } = this.renderer.getContents().find((x) => (x.index = resolved.index))
-          const el = resolved.anchor(doc)
+        const mark = () => {
+          const content = this.renderer.getContents().find((x) => x.index === resolved.index)
+          if (!content) return
+          const el = resolved.anchor(content.doc)
+          if (!el) return
           el.classList.add(activeClass)
           if (playbackActiveClass) el.ownerDocument.documentElement.classList.add(playbackActiveClass)
           lastActive = new WeakRef(el)
-        })
+        }
+        // BookOrbit: following the voice relocates the page, and every relocation collapses the selection,
+        // so a reader selecting text keeps it; the sentence is still marked wherever it is laid out.
+        if (holdsTextSelection(this.renderer)) mark()
+        else this.renderer.goTo(resolved).then(mark)
       })
       this.mediaOverlay.addEventListener('unhighlight', () => {
         const el = lastActive?.deref()
@@ -396,8 +462,26 @@ export class View extends HTMLElement {
     const progress = this.#sectionProgress?.getProgress(index, fraction, size) ?? {}
     const tocItem = this.#tocProgress?.getProgress(index, range)
     const pageItem = this.#pageProgress?.getProgress(index, range)
-    const cfi = this.getCFI(index, range)
-    this.lastLocation = { ...progress, tocItem, pageItem, cfi, range }
+    const cfi = this.getCFI(index, getReadingProgressRange(range))
+    const source = this.book.sections[index]?.id ?? null
+    const contentSourceProgressPercent = toPercent(fraction)
+    const koboLocationValue = getKoboSpanValue(range)
+    const koboLocationType = koboLocationValue ? 'KoboSpan' : null
+    // Convert the source CFI on the server, where the original XHTML is available.
+    const koreaderProgress = null
+    this.lastLocation = {
+      ...progress,
+      reason,
+      tocItem,
+      pageItem,
+      cfi,
+      range,
+      source,
+      koboLocationType,
+      koboLocationValue,
+      contentSourceProgressPercent,
+      koreaderProgress,
+    }
     if (reason === 'snap' || reason === 'page' || reason === 'scroll') this.history.replaceState(cfi)
     this.#emit('relocate', this.lastLocation)
   }
@@ -641,12 +725,16 @@ export class View extends HTMLElement {
     await this.renderer.next(distance)
   }
 
+  #isRTL() {
+    return this.book?.dir === 'rtl' || this.renderer?.getAttribute?.('dir') === 'rtl'
+  }
+
   goLeft() {
-    return this.book.dir === 'rtl' ? this.next() : this.prev()
+    return this.#isRTL() ? this.next() : this.prev()
   }
 
   goRight() {
-    return this.book.dir === 'rtl' ? this.prev() : this.next()
+    return this.#isRTL() ? this.prev() : this.next()
   }
 
   async *#searchSection(matcher, query, index) {

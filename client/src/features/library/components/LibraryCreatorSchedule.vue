@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Eye } from 'lucide-vue-next'
+import { useI18n } from 'vue-i18n'
+import { CalendarClock, Eye } from '@lucide/vue'
+import { isFiveFieldCronExpression } from '@bookorbit/types'
+import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
+import { parseCronToHuman } from '@/features/library/utils/cron'
+
+const { t, locale } = useI18n()
+
+const CUSTOM = '__custom__'
+const NEVER = '__never__'
 
 const props = defineProps<{
   watch: boolean
@@ -12,121 +21,106 @@ const emit = defineEmits<{
   'update:autoScanCronExpression': [value: string | null]
 }>()
 
-const PRESETS = [
-  { label: 'Never', value: null },
-  { label: 'Every hour', value: '0 * * * *' },
-  { label: 'Every 6 hours', value: '0 */6 * * *' },
-  { label: 'Every 12 hours', value: '0 */12 * * *' },
-  { label: 'Daily', value: '0 0 * * *' },
-  { label: 'Weekly', value: '0 0 * * 1' },
-  { label: 'Custom', value: '__custom__' },
-]
-
-const CRON_REGEX = /^((\*|\d+(-\d+)?(,\d+(-\d+)?)*)(\/\d+)? ){4}(\*|\d+(-\d+)?(,\d+(-\d+)?)*)(\/\d+)?$/
-
-const isCustom = computed(() => {
-  if (props.autoScanCronExpression === null) return false
-  return !PRESETS.some((p) => p.value === props.autoScanCronExpression)
-})
-
-const isCronValid = computed(() => {
-  if (!isCustom.value || !props.autoScanCronExpression) return true
-  return CRON_REGEX.test(props.autoScanCronExpression)
-})
+const presets = computed(() => [
+  { label: t('library.creator.schedule.presets.never'), value: NEVER },
+  { label: t('library.creator.schedule.presets.hourly'), value: '0 * * * *' },
+  { label: t('library.creator.schedule.presets.every6Hours'), value: '0 */6 * * *' },
+  { label: t('library.creator.schedule.presets.every12Hours'), value: '0 */12 * * *' },
+  { label: t('library.creator.schedule.presets.daily'), value: '0 0 * * *' },
+  { label: t('library.creator.schedule.presets.weekly'), value: '0 0 * * 1' },
+  { label: t('library.creator.schedule.presets.custom'), value: CUSTOM },
+])
 
 const selectedPreset = computed(() => {
-  if (props.autoScanCronExpression === null) return null
-  if (isCustom.value) return '__custom__'
-  return props.autoScanCronExpression
+  if (props.autoScanCronExpression === null) return NEVER
+  return presets.value.some((preset) => preset.value === props.autoScanCronExpression) ? props.autoScanCronExpression : CUSTOM
+})
+const isCustom = computed(() => selectedPreset.value === CUSTOM)
+const isCronValid = computed(() => !isCustom.value || !props.autoScanCronExpression || isFiveFieldCronExpression(props.autoScanCronExpression))
+
+const humanSchedule = computed(() => {
+  const cron = props.autoScanCronExpression
+  if (!cron) return t('library.creator.schedule.human.disabled')
+  const known: Record<string, string> = {
+    '0 * * * *': t('library.creator.schedule.human.hourly'),
+    '0 */6 * * *': t('library.creator.schedule.human.every6Hours'),
+    '0 */12 * * *': t('library.creator.schedule.human.every12Hours'),
+    '0 0 * * *': t('library.creator.schedule.human.dailyMidnight'),
+    '0 0 * * 1': t('library.creator.schedule.human.weeklyMonday'),
+  }
+  if (known[cron]) return known[cron]
+  const description = parseCronToHuman(cron, locale.value)
+  return !description || description === cron ? t('library.creator.schedule.human.invalid') : description
 })
 
-function selectPreset(value: string | null) {
-  if (value === '__custom__') {
-    emit('update:autoScanCronExpression', '*/30 * * * *')
-  } else {
-    emit('update:autoScanCronExpression', value)
-  }
+function handleWatchUpdate(value: boolean) {
+  emit('update:watch', value)
 }
 
-function humanReadableCron(cron: string | null): string {
-  if (!cron) return 'Auto-scan disabled'
-  const map: Record<string, string> = {
-    '0 * * * *': 'Every hour',
-    '0 */6 * * *': 'Every 6 hours',
-    '0 */12 * * *': 'Every 12 hours',
-    '0 0 * * *': 'Daily at midnight',
-    '0 0 * * 1': 'Weekly on Monday at midnight',
-  }
-  return map[cron] ?? `Cron: ${cron}`
+function selectPreset(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  if (value === NEVER) emit('update:autoScanCronExpression', null)
+  else if (value === CUSTOM) emit('update:autoScanCronExpression', '*/30 * * * *')
+  else emit('update:autoScanCronExpression', value)
+}
+
+function handleCronInput(event: Event) {
+  emit('update:autoScanCronExpression', (event.target as HTMLInputElement).value || null)
 }
 </script>
 
 <template>
-  <div class="px-6 py-6 space-y-8">
-    <!-- Watch folders -->
-    <div>
-      <p class="text-[11px] font-semibold uppercase tracking-widest text-foreground/80 mb-3">File watching</p>
-      <div class="rounded-lg border border-border overflow-hidden divide-y divide-border">
-        <label class="flex items-center justify-between px-5 py-4 bg-card cursor-pointer">
-          <div>
-            <p class="text-sm font-medium text-foreground">Watch folders</p>
-            <p class="text-xs text-muted-foreground mt-0.5">Automatically detect new files added to library folders.</p>
-          </div>
-          <button
-            role="switch"
-            :aria-checked="watch"
-            class="relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
-            :class="watch ? 'bg-primary' : 'bg-muted-foreground/30'"
-            @click="emit('update:watch', !watch)"
+  <section class="divide-y divide-border rounded-xl border border-border bg-card">
+    <div class="flex items-start gap-3.5 px-4 py-3.5">
+      <Eye :size="17" class="mt-0.5 shrink-0 text-foreground" aria-hidden="true" />
+      <div class="min-w-0 flex-1">
+        <p class="text-sm font-semibold text-foreground">{{ t('library.creator.schedule.watchFolders.title') }}</p>
+        <p class="mt-0.5 text-xs text-muted-foreground">{{ t('library.creator.schedule.watchFolders.hint') }}</p>
+      </div>
+      <ToggleSwitch :model-value="watch" :aria-label="t('library.creator.schedule.watchFolders.title')" @update:model-value="handleWatchUpdate" />
+    </div>
+
+    <div class="flex items-start gap-3.5 px-4 py-3.5">
+      <CalendarClock :size="17" class="mt-0.5 shrink-0 text-foreground" aria-hidden="true" />
+      <div class="min-w-0 flex-1">
+        <label for="library-scan-preset" class="text-sm font-semibold text-foreground">{{ t('library.creator.schedule.autoScanSchedule') }}</label>
+        <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+          <select
+            id="library-scan-preset"
+            :value="selectedPreset"
+            class="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring @md:w-48"
+            aria-describedby="library-scan-summary"
+            @change="selectPreset"
           >
-            <span
-              class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out"
-              :class="watch ? 'translate-x-4' : 'translate-x-0'"
-            />
-          </button>
-        </label>
+            <option v-for="preset in presets" :key="preset.value" :value="preset.value">{{ preset.label }}</option>
+          </select>
+          <p id="library-scan-summary" class="flex items-center gap-1.5 text-xs text-muted-foreground" aria-live="polite">
+            <Eye :size="12" class="shrink-0" aria-hidden="true" />
+            {{ humanSchedule }}
+          </p>
+        </div>
+
+        <div v-if="isCustom" class="mt-3">
+          <label for="library-scan-cron" class="mb-1.5 block text-xs font-medium text-muted-foreground">{{
+            t('library.creator.schedule.cronExpression')
+          }}</label>
+          <input
+            id="library-scan-cron"
+            type="text"
+            dir="ltr"
+            :value="autoScanCronExpression ?? ''"
+            placeholder="0 0 * * *"
+            class="h-9 w-full rounded-md border bg-background px-3 font-mono text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 @md:w-60"
+            :class="isCronValid ? 'border-input focus:ring-ring' : 'border-destructive focus:ring-destructive'"
+            :aria-invalid="!isCronValid"
+            aria-describedby="library-scan-cron-help"
+            @input="handleCronInput"
+          />
+          <p v-if="!isCronValid" id="library-scan-cron-help" class="mt-1 text-xs text-destructive">{{ t('library.creator.schedule.cronInvalid') }}</p>
+          <p v-else id="library-scan-cron-help" class="mt-1 text-xs text-muted-foreground">{{ t('library.creator.schedule.cronFormat') }}</p>
+        </div>
+        <p class="mt-2 text-xs text-muted-foreground">{{ t('library.creator.schedule.timezoneHint') }}</p>
       </div>
     </div>
-
-    <!-- Auto-scan schedule -->
-    <div>
-      <p class="text-[11px] font-semibold uppercase tracking-widest text-foreground/80 mb-3">Auto-scan schedule</p>
-      <div class="grid grid-cols-3 gap-2 mb-4">
-        <button
-          v-for="preset in PRESETS"
-          :key="String(preset.value)"
-          class="px-3 py-2 rounded-lg border text-xs font-medium transition-colors"
-          :class="
-            selectedPreset === preset.value
-              ? 'border-primary bg-primary/10 text-primary'
-              : 'border-border text-muted-foreground hover:border-primary/40 hover:text-foreground'
-          "
-          @click="selectPreset(preset.value)"
-        >
-          {{ preset.label }}
-        </button>
-      </div>
-
-      <!-- Custom cron input -->
-      <div v-if="isCustom || selectedPreset === '__custom__'" class="mt-2">
-        <label class="block text-xs font-medium text-muted-foreground mb-1.5">Cron expression</label>
-        <input
-          type="text"
-          :value="autoScanCronExpression ?? ''"
-          placeholder="0 0 * * *"
-          class="w-full rounded-md border bg-background px-3 py-2 text-sm font-mono text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:ring-2"
-          :class="isCronValid ? 'border-border focus:ring-ring' : 'border-destructive focus:ring-destructive'"
-          @input="emit('update:autoScanCronExpression', ($event.target as HTMLInputElement).value || null)"
-        />
-        <p v-if="!isCronValid" class="mt-1 text-xs text-destructive">Invalid cron expression.</p>
-        <p v-else class="mt-1 text-xs text-muted-foreground">Format: minute hour day month weekday</p>
-      </div>
-
-      <!-- Human readable preview -->
-      <div class="flex items-center gap-2 mt-3 text-xs text-muted-foreground">
-        <Eye :size="12" />
-        {{ humanReadableCron(autoScanCronExpression) }}
-      </div>
-    </div>
-  </div>
+  </section>
 </template>

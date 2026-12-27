@@ -9,9 +9,11 @@ describe('buildFileMetadataPatch', () => {
       goodreadsId: 'goodreads-1',
       amazonId: 'B00TEST',
       hardcoverId: 'hardcover-1',
+      hardcoverEditionId: '8941973',
       openLibraryId: 'OL123W',
       itunesId: 'itunes-1',
       audibleId: 'audible-1',
+      librofmId: '9781234567890',
       comicvineId: 'comicvine-1',
       ranobedbId: 'ranobe-1',
     })
@@ -21,9 +23,11 @@ describe('buildFileMetadataPatch', () => {
       goodreadsId: 'goodreads-1',
       amazonId: 'B00TEST',
       hardcoverId: 'hardcover-1',
+      hardcoverEditionId: '8941973',
       openLibraryId: 'OL123W',
       itunesId: 'itunes-1',
       audibleId: 'audible-1',
+      librofmId: '9781234567890',
       comicvineId: 'comicvine-1',
       ranobedbId: 'ranobe-1',
     })

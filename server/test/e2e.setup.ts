@@ -1,5 +1,6 @@
 import { vi } from 'vitest';
 
-vi.mock('../src/modules/scanner/lib/stability', () => ({
-  waitForStability: vi.fn().mockResolvedValue(undefined),
+vi.mock('../src/common/utils/fs-stability.utils', () => ({
+  waitForStability: vi.fn().mockResolvedValue(true),
+  waitForDirectoryStability: vi.fn().mockResolvedValue(true),
 }));

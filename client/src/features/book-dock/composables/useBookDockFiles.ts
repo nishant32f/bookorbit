@@ -1,9 +1,42 @@
 import { computed, reactive, ref } from 'vue'
-import { api } from '@/lib/api'
-import type { BookDockFile, BookDockFilesPage, BookDockFileStatus } from '@bookorbit/types'
+import { fetchBookDockFiles } from '../api/book-dock.api'
+import type { BookDockFile, BookDockHoldFilter, BookDockHoldReason } from '@bookorbit/types'
 
-export type SortField = 'createdAt' | 'fileName' | 'format' | 'status' | 'fileSize'
+export type SortField = 'createdAt' | 'fileName' | 'format' | 'status' | 'fileSize' | 'attention'
 export type SortOrder = 'asc' | 'desc'
+
+/** The chip set above the list. A held file is ready but waits, so On hold and Ready never overlap. */
+export type BookDockView = 'all' | 'onHold' | 'working' | 'ready' | 'error'
+
+/** The dock switcher: every dock, Unsorted, or one library dock by id. */
+export type BookDockKey = 'all' | 'unsorted' | number
+
+/** What a bulk action or finalize applies to: picked ids, or everything the page's filters match. */
+export interface BookDockSelectionPayload {
+  fileIds?: number[]
+  selectAll?: boolean
+  excludedIds?: number[]
+  status?: string
+  search?: string
+  dock?: string
+  hold?: BookDockHoldFilter
+}
+
+/** The request's status and hold filters for a view; Working covers every unsettled status. */
+function viewFilters(view: BookDockView, reason: BookDockHoldReason | null): Pick<BookDockSelectionPayload, 'status' | 'hold'> {
+  switch (view) {
+    case 'onHold':
+      return { hold: reason ?? 'held' }
+    case 'working':
+      return { status: 'pending' }
+    case 'ready':
+      return { hold: 'clear' }
+    case 'error':
+      return { status: 'error' }
+    default:
+      return {}
+  }
+}
 
 export function useBookDockFiles() {
   const items = ref<BookDockFile[]>([])
@@ -12,11 +45,13 @@ export function useBookDockFiles() {
   const initialized = ref(false)
 
   const filters = reactive({
-    status: undefined as BookDockFileStatus | undefined,
+    dock: 'all' as BookDockKey,
+    view: 'all' as BookDockView,
+    reason: null as BookDockHoldReason | null,
     search: '',
     page: 1,
     limit: 20,
-    sort: 'createdAt' as SortField,
+    sort: 'attention' as SortField,
     order: 'desc' as SortOrder,
   })
 
@@ -33,17 +68,14 @@ export function useBookDockFiles() {
     loading.value = true
     try {
       const params = new URLSearchParams()
-      if (filters.status) params.set('status', filters.status)
+      for (const [key, value] of Object.entries(scopeFilters())) if (value) params.set(key, value)
       if (filters.search) params.set('search', filters.search)
       params.set('page', String(filters.page))
       params.set('limit', String(filters.limit))
       params.set('sort', filters.sort)
       params.set('order', filters.order)
 
-      const res = await api(`/api/v1/book-dock/files?${params}`)
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-
-      const data: BookDockFilesPage = await res.json()
+      const data = await fetchBookDockFiles(params)
       if (reqId !== fetchReqSeq) return
       items.value = data.items
       total.value = data.total
@@ -57,9 +89,39 @@ export function useBookDockFiles() {
     }
   }
 
-  function setStatus(status: BookDockFileStatus | undefined) {
+  /** The dock and view filters as the server reads them, shared by the list and select-all. */
+  function scopeFilters(): Pick<BookDockSelectionPayload, 'dock' | 'status' | 'hold'> {
+    return {
+      ...(filters.dock === 'all' ? {} : { dock: String(filters.dock) }),
+      ...viewFilters(filters.view, filters.reason),
+    }
+  }
+
+  const activeView = computed<BookDockView>(() => filters.view)
+
+  function setView(view: BookDockView) {
     clearSelection()
-    filters.status = status
+    filters.view = view
+    filters.reason = null
+    filters.page = 1
+    fetchFiles()
+  }
+
+  /** Narrows On hold to one reason; null shows every reason. */
+  function setHoldReason(reason: BookDockHoldReason | null) {
+    clearSelection()
+    filters.view = 'onHold'
+    filters.reason = reason
+    filters.page = 1
+    fetchFiles()
+  }
+
+  /** Switches dock; `view` keeps the chip when the new dock still has files under it. */
+  function setDock(dock: BookDockKey, view: BookDockView = 'all') {
+    clearSelection()
+    filters.dock = dock
+    filters.view = view
+    filters.reason = null
     filters.page = 1
     fetchFiles()
   }
@@ -136,6 +198,12 @@ export function useBookDockFiles() {
     lastToggledId.value = null
   }
 
+  function removeDeletedSelection(id: number) {
+    selectedIds.value.delete(id)
+    excludedIds.value.delete(id)
+    if (lastToggledId.value === id) lastToggledId.value = null
+  }
+
   function isSelected(id: number): boolean {
     if (selectAll.value) return !excludedIds.value.has(id)
     return selectedIds.value.has(id)
@@ -148,18 +216,12 @@ export function useBookDockFiles() {
 
   const hasSelection = computed(() => selectionCount.value > 0)
 
-  function getSelectionPayload(): {
-    fileIds?: number[]
-    selectAll?: boolean
-    excludedIds?: number[]
-    status?: BookDockFileStatus
-    search?: string
-  } {
+  function getSelectionPayload(): BookDockSelectionPayload {
     if (selectAll.value) {
       return {
         selectAll: true,
         excludedIds: [...excludedIds.value],
-        ...(filters.status ? { status: filters.status } : {}),
+        ...scopeFilters(),
         ...(filters.search ? { search: filters.search } : {}),
       }
     }
@@ -174,13 +236,17 @@ export function useBookDockFiles() {
     filters,
     pageCount,
     fetchFiles,
-    setStatus,
+    activeView,
+    setView,
+    setHoldReason,
+    setDock,
     setSearch,
     setSort,
     setPage,
     toggleSelect,
     toggleSelectAll,
     clearSelection,
+    removeDeletedSelection,
     isSelected,
     selectAll,
     selectionCount,

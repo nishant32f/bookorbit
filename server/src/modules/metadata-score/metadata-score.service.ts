@@ -1,12 +1,14 @@
 import { Injectable, Logger } from '@nestjs/common';
 
-import type { MetadataScoreWeights } from '@bookorbit/types';
+import type { MetadataScoreRecalculationState, MetadataScoreWeights } from '@bookorbit/types';
+import { BookChangesService } from '../../common/book-changes/book-changes.service';
 import { AppSettingsService } from '../app-settings/app-settings.service';
 import { MetadataScoreRepository } from './metadata-score.repository';
 import { MetadataScoreScorer, type ScoreData } from './metadata-score.scorer';
 
 const RECALCULATION_PAGE_SIZE = 200;
 const RECALCULATION_WRITE_CONCURRENCY = 25;
+const ON_DEMAND_WRITE_CONCURRENCY = 25;
 const RECALCULATION_EVENT = 'metadata_score.recalculate_all';
 const RECALCULATION_BOOK_EVENT = 'metadata_score.recalculate_book';
 
@@ -15,7 +17,7 @@ export enum MetadataRecalculationTrigger {
   WEIGHTS_UPDATE = 'weights_update',
 }
 
-export type MetadataRecalculationState = 'idle' | 'running' | 'completed' | 'failed';
+export type MetadataRecalculationState = MetadataScoreRecalculationState;
 
 export type MetadataRecalculationStatus = {
   state: MetadataRecalculationState;
@@ -31,6 +33,7 @@ export type MetadataRecalculationStatus = {
 @Injectable()
 export class MetadataScoreService {
   private readonly logger = new Logger(MetadataScoreService.name);
+  private readonly pendingBookCalculations = new Map<number, Promise<void>>();
   private runningPromise: Promise<void> | null = null;
   private status: MetadataRecalculationStatus = this.makeInitialStatus();
 
@@ -38,6 +41,7 @@ export class MetadataScoreService {
     private readonly repo: MetadataScoreRepository,
     private readonly scorer: MetadataScoreScorer,
     private readonly appSettings: AppSettingsService,
+    private readonly bookChanges: BookChangesService,
   ) {}
 
   async getWeights(): Promise<MetadataScoreWeights> {
@@ -66,11 +70,55 @@ export class MetadataScoreService {
     return { started: true, status: this.getRecalculationStatus() };
   }
 
+  /**
+   * Every metadata write ends here, so this is also where the change is announced: sooner, and a
+   * rule on the score would be judged by the old one. A failed score does not undo the write, so the
+   * change is announced either way.
+   */
   async calculateAndSave(bookId: number): Promise<void> {
-    const [data, weights] = await Promise.all([this.repo.loadScoreData(bookId), this.appSettings.getMetadataScoreWeights()]);
+    try {
+      await this.enqueueBookCalculation(bookId, async () => {
+        const weights = await this.appSettings.getMetadataScoreWeights();
+        await this.calculateAndSaveWithWeights(bookId, weights);
+      });
+    } finally {
+      this.bookChanges.notify({ bookIds: [bookId] });
+    }
+  }
+
+  /** {@link calculateAndSave} for many books, announced as one change. */
+  async calculateAndSaveMany(bookIds: number[]): Promise<void> {
+    const uniqueBookIds = [...new Set(bookIds)].filter((bookId) => Number.isInteger(bookId) && bookId > 0);
+    if (uniqueBookIds.length === 0) return;
+
+    try {
+      const weights = await this.appSettings.getMetadataScoreWeights();
+      for (let index = 0; index < uniqueBookIds.length; index += ON_DEMAND_WRITE_CONCURRENCY) {
+        const chunk = uniqueBookIds.slice(index, index + ON_DEMAND_WRITE_CONCURRENCY);
+        await Promise.all(chunk.map((bookId) => this.enqueueBookCalculation(bookId, () => this.calculateAndSaveWithWeights(bookId, weights))));
+      }
+    } finally {
+      this.bookChanges.notify({ bookIds: uniqueBookIds });
+    }
+  }
+
+  private async calculateAndSaveWithWeights(bookId: number, weights: MetadataScoreWeights): Promise<void> {
+    const data = await this.repo.loadScoreData(bookId);
     if (!data) return;
     const score = this.scorer.compute(data, weights);
     await this.repo.updateMetadataScore(bookId, score);
+  }
+
+  private enqueueBookCalculation(bookId: number, calculate: () => Promise<void>): Promise<void> {
+    const previous = this.pendingBookCalculations.get(bookId) ?? Promise.resolve();
+    const calculation = previous.catch(() => undefined).then(calculate);
+    this.pendingBookCalculations.set(bookId, calculation);
+
+    return calculation.finally(() => {
+      if (this.pendingBookCalculations.get(bookId) === calculation) {
+        this.pendingBookCalculations.delete(bookId);
+      }
+    });
   }
 
   private async runRecalculation(trigger: MetadataRecalculationTrigger): Promise<void> {
@@ -124,6 +172,8 @@ export class MetadataScoreService {
       this.logger.warn(
         `[${RECALCULATION_EVENT}] [fail] trigger=${trigger} durationMs=${Date.now() - startedAt} processed=${this.status.processed} succeeded=${this.status.succeeded} failed=${this.status.failed} errorClass=${errorClass} error="${errorMessage}" - metadata score recalculation failed`,
       );
+    } finally {
+      this.bookChanges.notify({ everyone: true });
     }
   }
 

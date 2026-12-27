@@ -1,6 +1,11 @@
-import { buildXmp } from './pdf-xmp-builder';
+import type { BookWritePayload, BookWritePayloadKey } from '../../interfaces/book-write-payload.interface';
+import { mergeXmp } from './pdf-xmp-builder';
 
-describe('buildXmp', () => {
+function buildXmp(payload: BookWritePayload, fieldMask: Set<BookWritePayloadKey>): string {
+  return mergeXmp(null, payload, fieldMask, new Date()).xmpXml;
+}
+
+describe('mergeXmp without a packet', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-02-03T04:05:06.000Z'));
@@ -45,11 +50,11 @@ describe('buildXmp', () => {
   });
 
   it('writes series only when both seriesName and seriesIndex are selected and present', () => {
-    const withBoth = buildXmp({ seriesName: 'Dune', seriesIndex: 1 }, new Set(['seriesName', 'seriesIndex']));
+    const withBoth = buildXmp({ seriesName: 'Dune', seriesIndex: '5.10' }, new Set(['seriesName', 'seriesIndex']));
     expect(withBoth).toContain('<bookorbit:seriesName>Dune</bookorbit:seriesName>');
-    expect(withBoth).toContain('<bookorbit:seriesIndex>1</bookorbit:seriesIndex>');
+    expect(withBoth).toContain('<bookorbit:seriesIndex>5.10</bookorbit:seriesIndex>');
 
-    const missingMask = buildXmp({ seriesName: 'Dune', seriesIndex: 1 }, new Set(['seriesName']));
+    const missingMask = buildXmp({ seriesName: 'Dune', seriesIndex: '1' }, new Set(['seriesName']));
     expect(missingMask).not.toContain('bookorbit:seriesName');
     expect(missingMask).not.toContain('bookorbit:seriesIndex');
   });
@@ -69,7 +74,7 @@ describe('buildXmp', () => {
         genres: ['Science Fiction', 'Space Opera'],
         subtitle: 'Book One',
         seriesName: 'Dune',
-        seriesIndex: 1,
+        seriesIndex: '1',
         isbn13: '9780441172719',
         isbn10: '0441172717',
         pageCount: 412,
@@ -77,6 +82,7 @@ describe('buildXmp', () => {
         googleBooksId: 'google-1',
         amazonId: 'amazon-1',
         hardcoverId: 'hardcover-1',
+        hardcoverEditionId: '8941973',
         openLibraryId: 'OL123W',
         itunesId: 'itunes-1',
         tags: ['classic'],
@@ -99,6 +105,7 @@ describe('buildXmp', () => {
         'googleBooksId',
         'amazonId',
         'hardcoverId',
+        'hardcoverEditionId',
         'openLibraryId',
         'itunesId',
         'tags',
@@ -110,6 +117,7 @@ describe('buildXmp', () => {
     expect(xmp).toContain('<dc:publisher>Ace</dc:publisher>');
     expect(xmp).toContain('<bookorbit:isbn13>9780441172719</bookorbit:isbn13>');
     expect(xmp).toContain('<bookorbit:googleBooksId>google-1</bookorbit:googleBooksId>');
+    expect(xmp).toContain('<bookorbit:hardcoverEditionId>8941973</bookorbit:hardcoverEditionId>');
     expect(xmp).toContain('<bookorbit:itunesId>itunes-1</bookorbit:itunesId>');
   });
 });

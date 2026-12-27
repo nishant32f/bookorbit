@@ -1,3 +1,4 @@
+import { RefreshDto } from './dto/refresh.dto';
 import {
   Body,
   Controller,
@@ -19,6 +20,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { AuditAction, AuditResource, Permission } from '@bookorbit/types';
 import { AllowDefaultPassword } from '../../common/decorators/allow-default-password.decorator';
+import { AllowApiKey, InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { ForbidPermission } from '../../common/decorators/forbid-permission.decorator';
@@ -29,6 +31,7 @@ import { MagicLinkService } from './magic-link.service';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { LoginDto } from './dto/login.dto';
+import { LogoutDto } from './dto/logout.dto';
 import { OidcCallbackDto } from './dto/oidc-callback.dto';
 import { OidcUnlinkDto } from './dto/oidc-unlink.dto';
 import { RegisterDto } from './dto/register.dto';
@@ -43,6 +46,7 @@ const ONE_MINUTE_MS = 60_000;
 const ONE_HOUR_MS = 3_600_000;
 
 @Controller('auth')
+@InteractiveOnly()
 export class AuthController {
   constructor(
     private readonly authService: AuthService,
@@ -64,6 +68,12 @@ export class AuthController {
   }
 
   @Public()
+  @Get('login-options')
+  loginOptions() {
+    return this.authService.loginOptions();
+  }
+
+  @Public()
   @Throttle({ default: { limit: 3, ttl: ONE_MINUTE_MS } })
   @Post('setup')
   @HttpCode(HttpStatus.CREATED)
@@ -82,19 +92,20 @@ export class AuthController {
   @Public()
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  refresh(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
-    return this.authService.refresh(req, reply);
+  refresh(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply, @Body() dto: RefreshDto) {
+    return this.authService.refresh(req, reply, dto);
   }
 
   @Public()
   @Post('logout')
   @HttpCode(HttpStatus.OK)
-  logout(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
-    return this.authService.logout(req, reply);
+  logout(@Body() dto: LogoutDto, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
+    return this.authService.logout(req, reply, dto);
   }
 
   @Get('me')
   @AllowDefaultPassword()
+  @AllowApiKey()
   me(@CurrentUser() user: RequestUser) {
     return this.authService.buildUserResponse(user);
   }
@@ -194,7 +205,7 @@ export class AuthController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ForbidPermission(Permission.DemoRestricted, 'Demo-restricted account cannot edit account settings')
   oidcUnlinkIdentity(@CurrentUser() user: RequestUser, @Param('providerId', ParseIntPipe) providerId: number, @Body() dto: OidcUnlinkDto) {
-    return this.oidcService.unlinkIdentity(user.id, providerId, dto.password);
+    return this.oidcService.unlinkIdentity(user.id, providerId, dto.password, user.authenticationMethod);
   }
 
   @Post('magic-links')

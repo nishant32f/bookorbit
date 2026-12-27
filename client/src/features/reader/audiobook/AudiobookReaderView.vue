@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type WatchStopHandle } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Bookmark,
@@ -9,6 +10,8 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Maximize,
+  Minimize,
   Minus,
   Moon,
   Pause,
@@ -22,23 +25,31 @@ import {
   Volume2,
   VolumeX,
   X,
-} from 'lucide-vue-next'
-import type { AudiobookChapter, BookDetail, BookDetailFile } from '@bookorbit/types'
+} from '@lucide/vue'
+import type { AudiobookManifest, AudiobookManifestAsset, AudiobookManifestChapter, BookDetail } from '@bookorbit/types'
 import { api } from '@/lib/api'
+import CoverFill from '@/features/book/components/CoverFill.vue'
 import BookCoverPlaceholder from '@/features/book/components/BookCoverPlaceholder.vue'
+import { useCoverVersions } from '@/features/book/composables/useCoverVersions'
 import { bookCoverPalette } from '@/features/book/lib/book-cover'
+import { createCoverFillArtworkUrl } from '@/features/book/lib/cover-fill-artwork'
 import { useAudioProgress } from './composables/useAudioProgress'
 import { useAudioQueue } from './composables/useAudioQueue'
 import { useAudioSettings } from './composables/useAudioSettings'
 import { useAudioBookmarks, type AudioBookmark } from './composables/useAudioBookmarks'
 import { useReadingSession } from '../shared/composables/useReadingSession'
+import { useFullscreen } from '../shared/composables/useFullscreen'
+
+const { t } = useI18n()
 
 const props = defineProps<{ bookId: number; fileId: number; peekMode?: boolean }>()
 const route = useRoute()
 const router = useRouter()
+const { coverUrl } = useCoverVersions()
 const trackingEnabled = computed(() => !props.peekMode)
 
 const detail = ref<BookDetail | null>(null)
+const manifest = ref<AudiobookManifest | null>(null)
 const loading = ref(true)
 const error = ref<string | null>(null)
 const showChapters = ref(false)
@@ -46,6 +57,8 @@ const chaptersTab = ref<'chapters' | 'bookmarks'>('chapters')
 const showSettings = ref(false)
 const showSleepTimer = ref(false)
 const showSpeedPicker = ref(false)
+const { isFullscreen, toggleFullscreen } = useFullscreen()
+const fullscreenLabel = computed(() => (isFullscreen.value ? 'Exit fullscreen' : 'Enter fullscreen'))
 
 const sleepButtonRef = ref<HTMLButtonElement | null>(null)
 const speedButtonRef = ref<HTMLButtonElement | null>(null)
@@ -59,27 +72,41 @@ watch(showChapters, (val) => {
 
 // ── Audio files ───────────────────────────────────────────────────────────────
 
-const audioFiles = computed<BookDetailFile[]>(() => {
-  if (!detail.value) return []
-  const AUDIO_EXTS = new Set(['m4b', 'm4a', 'mp3', 'opus', 'ogg', 'flac'])
-  return detail.value.files.filter((f) => f.format && AUDIO_EXTS.has(f.format.toLowerCase()))
-})
+const audioFiles = computed<AudiobookManifestAsset[]>(() => manifest.value?.assets ?? [])
 
 // ── Progress ──────────────────────────────────────────────────────────────────
 
-const progress = useAudioProgress(props.bookId, { trackingEnabled })
+const manifestRevision = computed(() => manifest.value?.revision ?? '')
+const progress = useAudioProgress(props.bookId, { trackingEnabled, manifestRevision, assets: audioFiles, onManifestStale: reloadStaleManifest })
+
+async function reloadStaleManifest() {
+  try {
+    const res = await api(`/api/v1/audiobooks/${props.bookId}/manifest`)
+    if (!res.ok || !mounted) return
+    const next = (await res.json()) as AudiobookManifest
+    const current = audioFiles.value
+    // The queue was built from the old track list, so only a manifest with the same tracks can replace it in place.
+    const sameTracks = next.assets.length === current.length && next.assets.every((asset, index) => asset.assetId === current[index]?.assetId)
+    if (!sameTracks) return
+    manifest.value = next
+    progress.flush()
+  } catch {
+    // Progress stays on hold until the manifest can be reloaded.
+  }
+}
 
 // ── Queue (created lazily after files load) ───────────────────────────────────
 
 let queue: ReturnType<typeof useAudioQueue> | null = null
 let stopQueuePlayingWatch: WatchStopHandle | null = null
+let stopQueueErrorWatch: WatchStopHandle | null = null
 const isPlaying = ref(false)
 const currentPosition = ref(0)
 const currentFileIndex = ref(0)
 
-function onFileEnd(fileId: number) {
+function onFileEnd(assetId: string) {
   if (!queue) return
-  const endedIdx = audioFiles.value.findIndex((f) => f.id === fileId)
+  const endedIdx = audioFiles.value.findIndex((f) => f.assetId === assetId)
   const nextIdx = (endedIdx >= 0 ? endedIdx : queue.currentIndex.value) + 1
   if (nextIdx < audioFiles.value.length) {
     queue.activateIndex(nextIdx, 0)
@@ -91,16 +118,17 @@ function onFileEnd(fileId: number) {
   }
 }
 
-function initQueue(startFileId: number, startPosition: number) {
+function initQueue(startAssetId: string, startPosition: number) {
   queue = useAudioQueue(
+    props.bookId,
     audioFiles.value.map((f) => ({
-      id: f.id,
+      assetId: f.assetId,
       format: f.format,
-      durationSeconds: f.durationSeconds,
+      durationMs: f.durationMs,
     })),
     onFileEnd,
   )
-  queue.goToFile(startFileId, startPosition)
+  queue.goToAsset(startAssetId, startPosition)
   queue.setSpeed(settings.playbackSpeed.value)
   queue.setVolume(settings.volume.value)
   stopQueuePlayingWatch?.()
@@ -110,6 +138,14 @@ function initQueue(startFileId: number, startPosition: number) {
       if (isPlaying.value !== playing) {
         isPlaying.value = playing
       }
+    },
+    { immediate: true },
+  )
+  stopQueueErrorWatch?.()
+  stopQueueErrorWatch = watch(
+    queue.loadError,
+    (message) => {
+      if (message && !error.value) error.value = message
     },
     { immediate: true },
   )
@@ -141,7 +177,7 @@ const audioBookmarks = useAudioBookmarks(props.bookId)
 
 // ── Reading session ───────────────────────────────────────────────────────────
 
-const session = useReadingSession(props.fileId, () => ({ percentage: progressPct.value }), { trackingEnabled })
+const session = useReadingSession(props.fileId, () => ({ percentage: progressPct.value }), { trackingEnabled, sessionType: 'listen' })
 
 // ── Ticker (updates position every 500ms while playing) ──────────────────────
 
@@ -157,8 +193,8 @@ function startTicker() {
     currentFileIndex.value = queue.currentIndex.value
 
     if (queue.isPlaying.value) {
-      const fileId = audioFiles.value[queue.currentIndex.value]?.id
-      if (fileId) progress.update(fileId, pos, progressPct.value)
+      const assetId = audioFiles.value[queue.currentIndex.value]?.assetId
+      if (assetId) progress.update(assetId, pos)
 
       // Keep the reading session alive during continuous playback (every ~60s)
       activityTickCount++
@@ -205,11 +241,23 @@ watch(isPlaying, (val) => {
 })
 
 let mounted = true
+let mediaSessionArtworkUrl: string | null = null
+let mediaSessionArtworkRevision = 0
+
+function releaseMediaSessionArtwork() {
+  mediaSessionArtworkRevision++
+  if (!mediaSessionArtworkUrl) return
+  URL.revokeObjectURL(mediaSessionArtworkUrl)
+  mediaSessionArtworkUrl = null
+}
 
 onUnmounted(() => {
   mounted = false
+  releaseMediaSessionArtwork()
   stopQueuePlayingWatch?.()
   stopQueuePlayingWatch = null
+  stopQueueErrorWatch?.()
+  stopQueueErrorWatch = null
   queue?.destroy()
   stopTicker()
   progress.flush()
@@ -226,15 +274,15 @@ onUnmounted(() => {
 })
 
 const displayTitle = computed(() => {
-  if (!detail.value) return 'Untitled'
+  if (!detail.value) return t('reader.audiobook.untitled')
+  if (manifest.value?.book.title) return manifest.value.book.title
   if (detail.value.title) return detail.value.title
-  const currentFile = audioFiles.value[currentFileIndex.value]
-  if (currentFile?.filename) return currentFile.filename
-  return detail.value.folderPath.split('/').pop() || 'Untitled'
+  return detail.value.folderPath.split('/').pop() || t('reader.audiobook.untitled')
 })
 
 const coverSeed = computed(() => detail.value?.title ?? detail.value?.folderPath.split('/').pop() ?? String(props.bookId))
 const coverPalette = computed(() => bookCoverPalette(coverSeed.value))
+const coverSrc = computed(() => (detail.value?.coverSource ? coverUrl(props.bookId, 'cover', detail.value.coverVersion, 'audio') : null))
 
 // ── Media Session ─────────────────────────────────────────────────────────────
 
@@ -250,18 +298,50 @@ function updateMediaPlaybackState() {
   }
 }
 
+function updateMediaSessionMetadata(book: BookDetail) {
+  if (!('mediaSession' in navigator)) return
+  releaseMediaSessionArtwork()
+  const revision = mediaSessionArtworkRevision
+  const src = book.coverSource ? coverUrl(props.bookId, 'cover', book.coverVersion, 'audio') : null
+  const metadata = (artwork: MediaImage[] = []) =>
+    new MediaMetadata({
+      title: displayTitle.value,
+      artist: book.authors.map((author) => author.name).join(', '),
+      artwork,
+    })
+
+  navigator.mediaSession.metadata = metadata()
+  if (!src) return
+
+  void createCoverFillArtworkUrl(src).then((artworkUrl) => {
+    if (!artworkUrl) return
+    if (!mounted || revision !== mediaSessionArtworkRevision) {
+      URL.revokeObjectURL(artworkUrl)
+      return
+    }
+    mediaSessionArtworkUrl = artworkUrl
+    navigator.mediaSession.metadata = metadata([{ src: artworkUrl, sizes: '512x512', type: 'image/jpeg' }])
+  })
+}
+
 // ── Controls ──────────────────────────────────────────────────────────────────
 
+function play() {
+  if (!queue || queue.isPlaying.value) return
+  queue.play()
+  isPlaying.value = true
+  session.onActivity()
+}
+
+function pause() {
+  if (!queue || !queue.isPlaying.value) return
+  queue.pause()
+  isPlaying.value = false
+}
+
 function togglePlay() {
-  if (!queue) return
-  if (queue.isPlaying.value) {
-    queue.pause()
-    isPlaying.value = false
-  } else {
-    queue.play()
-    isPlaying.value = true
-    session.onActivity()
-  }
+  if (queue?.isPlaying.value) pause()
+  else play()
 }
 
 function skipBack() {
@@ -328,10 +408,24 @@ function nextTrack() {
   session.onActivity()
 }
 
+/**
+ * `?at=<ms>` opens the book at a point on its whole timeline, such as a chapter picked on the book
+ * page. It is consumed once, so a reload resumes from wherever listening got to instead.
+ */
+function requestedStart(): { fileIndex: number; posInFile: number } | null {
+  const raw = route.query.at
+  const ms = typeof raw === 'string' && /^\d{1,10}$/.test(raw) ? Number(raw) : null
+  if (ms === null) return null
+  const query = { ...route.query }
+  delete query.at
+  void router.replace({ name: 'reader', params: route.params, query })
+  return fileAndOffsetForSeconds(ms / 1000)
+}
+
 function fileAndOffsetForSeconds(targetSecs: number): { fileIndex: number; posInFile: number } | null {
   let offset = 0
   for (let i = 0; i < audioFiles.value.length; i++) {
-    const fileDur = audioFiles.value[i]!.durationSeconds ?? 0
+    const fileDur = (audioFiles.value[i]!.durationMs ?? 0) / 1000
     if (i === audioFiles.value.length - 1 || offset + fileDur > targetSecs) {
       return { fileIndex: i, posInFile: Math.max(0, targetSecs - offset) }
     }
@@ -415,29 +509,29 @@ function openSpeedPicker() {
   showSpeedPicker.value = !showSpeedPicker.value
 }
 
-function seekToChapter(chapter: AudiobookChapter) {
+function seekToChapter(chapter: AudiobookManifestChapter) {
   seekToAbsoluteSeconds(chapter.startMs / 1000, true)
 }
 
 function seekToBookmark(bm: AudioBookmark) {
-  seekToAbsoluteSeconds(bm.positionSeconds, true)
+  seekToAbsoluteSeconds(bm.positionMs / 1000, true)
 }
 
-function deleteBookmark(id: number) {
+function deleteBookmark(id: string) {
   audioBookmarks.remove(id)
 }
 
 // ── Bookmarks toggle ──────────────────────────────────────────────────────────
 
 async function toggleBookmark() {
-  const nearby = audioBookmarks.bookmarks.value.find((b) => Math.abs(b.positionSeconds - absolutePositionSeconds.value) < 5)
+  const nearby = audioBookmarks.bookmarks.value.find((b) => Math.abs(b.positionMs / 1000 - absolutePositionSeconds.value) < 5)
   if (nearby) {
     await audioBookmarks.remove(nearby.id)
   } else {
     const title = currentChapter.value?.title
       ? `${currentChapter.value.title} - ${formatTime(absolutePositionSeconds.value)}`
       : formatTime(absolutePositionSeconds.value)
-    await audioBookmarks.add(absolutePositionSeconds.value, title)
+    await audioBookmarks.add(absolutePositionSeconds.value, title, currentChapter.value?.id)
   }
 }
 
@@ -463,11 +557,11 @@ let sleepChapterStartMs: number | null = null
 let sleepTimerInterval: ReturnType<typeof setInterval> | null = null
 
 const sleepTimerDisplay = computed(() => {
-  if (sleepAtChapterEnd.value) return 'Ch.'
-  const t = sleepTimerRemaining.value
-  if (t <= 0) return null
-  const m = Math.floor(t / 60)
-  const s = t % 60
+  if (sleepAtChapterEnd.value) return t('reader.audiobook.chapterAbbrev')
+  const secs = sleepTimerRemaining.value
+  if (secs <= 0) return null
+  const m = Math.floor(secs / 60)
+  const s = secs % 60
   return m > 0 ? `${m}m` : `${s}s`
 })
 
@@ -491,7 +585,7 @@ function setSleepTimer(minutes: number) {
 
 function setEndOfChapterSleep() {
   // If there are no chapters to watch, fall back to a 30-minute timer.
-  if (!detail.value?.audioMetadata?.chapters?.length) {
+  if (!manifest.value?.chapters.length) {
     setSleepTimer(30)
     return
   }
@@ -567,9 +661,9 @@ async function startTrackedReading() {
   delete query.mode
   await router.replace({ name: 'reader', params: route.params, query })
   await nextTick()
-  const fileId = audioFiles.value[currentFileIndex.value]?.id
-  if (fileId) {
-    progress.update(fileId, currentPosition.value, progressPct.value)
+  const assetId = audioFiles.value[currentFileIndex.value]?.assetId
+  if (assetId) {
+    progress.update(assetId, currentPosition.value)
     progress.flush()
   }
   session.onActivity()
@@ -580,14 +674,16 @@ async function startTrackedReading() {
 const absolutePositionSeconds = computed(() => {
   let offset = 0
   for (let i = 0; i < currentFileIndex.value; i++) {
-    offset += audioFiles.value[i]!.durationSeconds ?? 0
+    offset += (audioFiles.value[i]!.durationMs ?? 0) / 1000
   }
   return offset + currentPosition.value
 })
 
 const absolutePositionMs = computed(() => absolutePositionSeconds.value * 1000)
 
-const totalBookDuration = computed(() => audioFiles.value.reduce((sum, f) => sum + (f.durationSeconds ?? 0), 0))
+const totalBookDuration = computed(() => {
+  return (manifest.value?.totalDurationMs ?? 0) / 1000
+})
 
 const progressPct = computed(() => {
   const total = totalBookDuration.value
@@ -596,8 +692,8 @@ const progressPct = computed(() => {
 })
 
 const chapterTicks = computed(() => {
-  if (!detail.value?.audioMetadata?.chapters?.length || !totalBookDuration.value) return []
-  return detail.value.audioMetadata.chapters
+  if (!manifest.value?.chapters.length || !totalBookDuration.value) return []
+  return manifest.value.chapters
     .filter((ch) => ch.startMs > 0)
     .map((ch) => ({
       startMs: ch.startMs,
@@ -611,26 +707,25 @@ const bookmarkTicks = computed(() => {
   if (!total) return []
   return audioBookmarks.bookmarks.value.map((bm) => ({
     id: bm.id,
-    pct: Math.min((bm.positionSeconds / total) * 100, 100),
+    pct: Math.min((bm.positionMs / 1000 / total) * 100, 100),
   }))
 })
 
 const chapterDurations = computed<number[]>(() => {
-  const chapters = detail.value?.audioMetadata?.chapters
+  const chapters = manifest.value?.chapters
   if (!chapters?.length) return []
-  return chapters.map((ch, i) => {
-    const nextStartMs = chapters[i + 1]?.startMs ?? totalBookDuration.value * 1000
-    return Math.max(0, (nextStartMs - ch.startMs) / 1000)
+  return chapters.map((ch) => {
+    return Math.max(0, (ch.endMs - ch.startMs) / 1000)
   })
 })
 
 const SPEEDS = [0.75, 1.0, 1.25, 1.5, 2.0] as const
 
-const currentChapter = computed<AudiobookChapter | null>(() => {
-  const chapters = detail.value?.audioMetadata?.chapters
+const currentChapter = computed<AudiobookManifestChapter | null>(() => {
+  const chapters = manifest.value?.chapters
   if (!chapters?.length) return null
   const pos = absolutePositionMs.value
-  let current: AudiobookChapter | null = null
+  let current: AudiobookManifestChapter | null = null
   for (const ch of chapters) {
     if (ch.startMs <= pos) current = ch
     else break
@@ -638,12 +733,12 @@ const currentChapter = computed<AudiobookChapter | null>(() => {
   return current
 })
 
-const scrubberHoverChapter = computed<AudiobookChapter | null>(() => {
+const scrubberHoverChapter = computed<AudiobookManifestChapter | null>(() => {
   if (scrubberHoverSeconds.value === null) return null
-  const chapters = detail.value?.audioMetadata?.chapters
+  const chapters = manifest.value?.chapters
   if (!chapters?.length) return null
   const posMs = scrubberHoverSeconds.value * 1000
-  let cur: AudiobookChapter | null = null
+  let cur: AudiobookManifestChapter | null = null
   for (const ch of chapters) {
     if (ch.startMs <= posMs) cur = ch
     else break
@@ -651,12 +746,13 @@ const scrubberHoverChapter = computed<AudiobookChapter | null>(() => {
   return cur
 })
 
-const isNearBookmark = computed(() => audioBookmarks.bookmarks.value.some((b) => Math.abs(b.positionSeconds - absolutePositionSeconds.value) < 5))
+const isNearBookmark = computed(() => audioBookmarks.bookmarks.value.some((b) => Math.abs(b.positionMs / 1000 - absolutePositionSeconds.value) < 5))
 
 // ── Keyboard shortcuts ────────────────────────────────────────────────────────
 
 function handleKey(e: KeyboardEvent) {
-  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+  const target = (e.composedPath?.()[0] || e.target) as HTMLElement | null
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable) return
   if (showChapters.value || showSettings.value || showSleepTimer.value || showSpeedPicker.value) return
   if (e.key === ' ' || e.key === 'k') {
     e.preventDefault()
@@ -692,25 +788,20 @@ onMounted(async () => {
   document.addEventListener('keydown', handleKey)
 
   try {
-    const [detailRes] = await Promise.all([
+    const [detailRes, manifestRes] = await Promise.all([
       api(`/api/v1/books/${props.bookId}`).then((r) => r.json() as Promise<BookDetail>),
+      api(`/api/v1/audiobooks/${props.bookId}/manifest`).then((r) => r.json() as Promise<AudiobookManifest>),
       progress.load(),
       settings.init(),
     ])
     if (!mounted) return
     detail.value = detailRes
-    if (detailRes.audioMetadata?.chapters) {
-      detailRes.audioMetadata.chapters.sort((a, b) => a.startMs - b.startMs)
-    }
+    manifest.value = manifestRes
 
     if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: displayTitle.value,
-        artist: detailRes.authors.map((a: { name: string }) => a.name).join(', '),
-        artwork: detailRes.coverSource ? [{ src: `/api/v1/books/${props.bookId}/cover`, sizes: '512x512', type: 'image/jpeg' }] : [],
-      })
-      navigator.mediaSession.setActionHandler('play', togglePlay)
-      navigator.mediaSession.setActionHandler('pause', togglePlay)
+      updateMediaSessionMetadata(detailRes)
+      navigator.mediaSession.setActionHandler('play', play)
+      navigator.mediaSession.setActionHandler('pause', pause)
       navigator.mediaSession.setActionHandler('seekbackward', skipBack)
       navigator.mediaSession.setActionHandler('seekforward', skipForward)
       navigator.mediaSession.setActionHandler('previoustrack', prevTrack)
@@ -719,7 +810,7 @@ onMounted(async () => {
     }
   } catch (e) {
     if (!mounted) return
-    error.value = e instanceof Error ? e.message : 'Failed to load audiobook'
+    error.value = e instanceof Error ? e.message : t('reader.audiobook.loadError')
     loading.value = false
     return
   }
@@ -727,22 +818,28 @@ onMounted(async () => {
   loading.value = false
 
   if (!audioFiles.value.length) {
-    error.value = 'No audio files found for this book.'
+    error.value = t('reader.audiobook.noAudioFiles')
     return
   }
 
-  let startFileId = props.fileId
+  let startAssetId = audioFiles.value[0]!.assetId
   let startPosition = 0
+  const requested = requestedStart()
 
-  if (progress.loaded.value && progress.resumeFileId.value !== null) {
-    startFileId = progress.resumeFileId.value
+  if (requested) {
+    startAssetId = audioFiles.value[requested.fileIndex]!.assetId
+    startPosition = requested.posInFile
+  } else if (progress.loaded.value && progress.resumeAssetId.value !== null) {
+    startAssetId = progress.resumeAssetId.value
     startPosition = progress.resumePosition.value
   } else {
-    const isAudio = audioFiles.value.some((f) => f.id === startFileId)
-    if (!isAudio) startFileId = audioFiles.value[0]!.id
+    const detailAudioFiles =
+      detail.value?.files.filter((file) => file.format && ['m4b', 'm4a', 'mp3', 'opus', 'ogg', 'flac'].includes(file.format.toLowerCase())) ?? []
+    const detailIndex = detailAudioFiles.findIndex((file) => file.id === props.fileId)
+    startAssetId = audioFiles.value[Math.max(0, detailIndex)]?.assetId ?? startAssetId
   }
 
-  initQueue(startFileId, startPosition)
+  initQueue(startAssetId, startPosition)
   void audioBookmarks.load()
 })
 </script>
@@ -752,9 +849,9 @@ onMounted(async () => {
     <!-- Blurred cover backdrop -->
     <div class="absolute inset-0">
       <div
-        v-if="detail?.coverSource"
+        v-if="coverSrc"
         class="absolute inset-0 scale-110"
-        :style="{ backgroundImage: `url(/api/v1/books/${props.bookId}/cover)`, backgroundSize: 'cover', backgroundPosition: 'center' }"
+        :style="{ backgroundImage: `url(${coverSrc})`, backgroundSize: 'cover', backgroundPosition: 'center' }"
       />
       <div v-else class="absolute inset-0" :style="{ background: coverPalette.gradient }" />
       <div class="absolute inset-0 backdrop-blur-3xl bg-black/60" />
@@ -764,16 +861,16 @@ onMounted(async () => {
     <div v-if="loading" class="relative z-10 flex h-full items-center justify-center">
       <div class="flex flex-col items-center gap-3">
         <div class="w-8 h-8 rounded-full border-2 border-white/40 border-t-white animate-spin" />
-        <p class="text-sm text-white/60">Loading audiobook...</p>
+        <p class="text-sm text-white/60">{{ t('reader.audiobook.loading') }}</p>
       </div>
     </div>
 
     <!-- Error state -->
     <div v-else-if="error" class="relative z-10 flex h-full items-center justify-center p-8">
       <div class="text-center max-w-sm">
-        <p class="text-sm font-medium text-white mb-2">Failed to load audiobook</p>
+        <p class="text-sm font-medium text-white mb-2">{{ t('reader.audiobook.loadError') }}</p>
         <p class="text-xs text-white/50 mb-4">{{ error }}</p>
-        <button class="text-sm text-white/80 underline" @click="router.back">Go back</button>
+        <button class="text-sm text-white/80 underline" @click="router.back">{{ t('reader.header.goBack') }}</button>
       </div>
     </div>
 
@@ -787,14 +884,14 @@ onMounted(async () => {
           </button>
           <div class="flex-1 min-w-0 px-1">
             <p class="text-sm font-semibold truncate">{{ displayTitle }}</p>
-            <p v-if="detail.audioMetadata?.narrators.length" class="text-xs text-white/55 truncate">
-              {{ detail.audioMetadata.narrators.map((n) => n.name).join(', ') }}
+            <p v-if="manifest?.book.narrators.length" class="text-xs text-white/55 truncate">
+              {{ manifest.book.narrators.join(', ') }}
             </p>
           </div>
           <div v-if="props.peekMode" class="flex h-8 items-center gap-1 rounded-md border border-white/20 bg-white/10 px-1.5 text-white">
-            <span class="hidden text-[11px] font-medium sm:inline">Peeking</span>
+            <span class="hidden text-[11px] font-medium sm:inline">{{ t('reader.peek.badge') }}</span>
             <button class="h-6 rounded-sm bg-white px-2 text-[11px] font-semibold text-black hover:bg-white/90" @click="startTrackedReading">
-              Start reading
+              {{ t('reader.peek.startReading') }}
             </button>
           </div>
           <!-- Bookmark toggle -->
@@ -805,6 +902,15 @@ onMounted(async () => {
           >
             <BookmarkCheck v-if="isNearBookmark" class="w-5 h-5" />
             <Bookmark v-else class="w-5 h-5" />
+          </button>
+          <button
+            class="p-2 rounded-full hover:bg-white/10 transition-colors text-white/65"
+            :aria-label="fullscreenLabel"
+            :title="fullscreenLabel"
+            @click="toggleFullscreen"
+          >
+            <Minimize v-if="isFullscreen" class="w-5 h-5" />
+            <Maximize v-else class="w-5 h-5" />
           </button>
           <button class="p-2 rounded-full hover:bg-white/10 transition-colors text-white/65" @click="showSettings = !showSettings">
             <Settings class="w-5 h-5" />
@@ -820,14 +926,14 @@ onMounted(async () => {
               class="absolute -inset-4 rounded-2xl blur-3xl pointer-events-none transition-opacity duration-700"
               :class="isPlaying ? 'opacity-50' : 'opacity-15'"
               :style="
-                detail.coverSource
-                  ? { backgroundImage: `url(/api/v1/books/${props.bookId}/cover)`, backgroundSize: 'cover', backgroundPosition: 'center' }
+                coverSrc
+                  ? { backgroundImage: `url(${coverSrc})`, backgroundSize: 'cover', backgroundPosition: 'center' }
                   : { background: coverPalette.gradient }
               "
             />
             <!-- Cover -->
             <div class="absolute inset-0 rounded-2xl overflow-hidden ring-1 ring-white/10 shadow-2xl">
-              <img v-if="detail.coverSource" :src="`/api/v1/books/${props.bookId}/cover`" class="w-full h-full object-cover" :alt="displayTitle" />
+              <CoverFill v-if="coverSrc" :src="coverSrc" :alt="displayTitle" loading="eager" />
               <BookCoverPlaceholder
                 v-else
                 :title="detail.title"
@@ -865,7 +971,7 @@ onMounted(async () => {
                 class="absolute -top-8 pointer-events-none flex flex-col items-center"
                 :style="{ left: (scrubberHoverSeconds / (totalBookDuration || 1)) * 100 + '%', transform: 'translateX(-50%)' }"
               >
-                <span class="text-xs font-semibold text-white bg-black/70 rounded px-1.5 py-0.5 whitespace-nowrap">
+                <span class="text-xs font-semibold text-white bg-black/70 rounded-xs px-1.5 py-0.5 whitespace-nowrap">
                   {{ formatTime(scrubberHoverSeconds) }}
                 </span>
                 <span v-if="scrubberHoverChapter" class="text-[10px] text-white/60 truncate max-w-[10rem] text-center">
@@ -977,7 +1083,7 @@ onMounted(async () => {
                 <ChevronUp v-if="showSpeedPicker" class="w-3 h-3 text-white/55" />
                 <ChevronDown v-else class="w-3 h-3 text-white/55" />
               </span>
-              <span class="text-[10px] font-medium tracking-wide">Speed</span>
+              <span class="text-[10px] font-medium tracking-wide">{{ t('reader.audiobook.speed') }}</span>
             </button>
 
             <!-- Chapters / Bookmarks -->
@@ -986,7 +1092,7 @@ onMounted(async () => {
               @click="showChapters = !showChapters"
             >
               <BookOpen class="w-5 h-5" />
-              <span class="text-[10px] font-medium tracking-wide">Chapters</span>
+              <span class="text-[10px] font-medium tracking-wide">{{ t('reader.audiobook.chapters') }}</span>
             </button>
 
             <!-- Volume mute toggle -->
@@ -998,7 +1104,9 @@ onMounted(async () => {
               <VolumeX v-if="settings.volume.value === 0" class="w-5 h-5" />
               <Volume1 v-else-if="settings.volume.value < 0.5" class="w-5 h-5" />
               <Volume2 v-else class="w-5 h-5" />
-              <span class="text-[10px] font-medium tracking-wide">{{ settings.volume.value === 0 ? 'Muted' : 'Volume' }}</span>
+              <span class="text-[10px] font-medium tracking-wide">{{
+                settings.volume.value === 0 ? t('reader.audiobook.muted') : t('reader.audiobook.volume')
+              }}</span>
             </button>
 
             <!-- Sleep timer -->
@@ -1011,7 +1119,7 @@ onMounted(async () => {
               >
                 <Moon class="w-5 h-5" />
                 <span class="text-[10px] font-medium tracking-wide">
-                  {{ sleepTimerDisplay ? sleepTimerDisplay : 'Sleep' }}
+                  {{ sleepTimerDisplay ? sleepTimerDisplay : t('reader.audiobook.sleep') }}
                 </span>
               </button>
             </div>
@@ -1023,7 +1131,7 @@ onMounted(async () => {
       <Transition name="fade">
         <div v-if="showSleepTimer" class="absolute inset-0 z-30" @click="showSleepTimer = false">
           <div class="absolute bg-black/85 backdrop-blur-xl border border-white/10 rounded-2xl p-3 shadow-2xl" :style="sleepPopoverStyle" @click.stop>
-            <p class="text-[10px] font-semibold text-white/50 uppercase tracking-widest px-2 mb-2">Sleep timer</p>
+            <p class="text-[10px] font-semibold text-white/50 uppercase tracking-widest px-2 mb-2">{{ t('reader.audiobook.sleepTimer') }}</p>
             <div class="flex flex-col gap-0.5">
               <button
                 v-for="mins in [15, 30, 45, 60]"
@@ -1031,16 +1139,16 @@ onMounted(async () => {
                 class="text-sm text-left px-3 py-2 rounded-lg transition-colors hover:bg-white/10 text-white"
                 @click="setSleepTimer(mins)"
               >
-                {{ mins }} minutes
+                {{ t('reader.audiobook.minutes', { count: mins }) }}
               </button>
               <button
                 class="text-sm text-left px-3 py-2 rounded-lg transition-colors text-white"
-                :class="detail?.audioMetadata?.chapters?.length ? 'hover:bg-white/10' : 'opacity-40 cursor-not-allowed'"
-                :disabled="!detail?.audioMetadata?.chapters?.length"
-                :title="!detail?.audioMetadata?.chapters?.length ? 'No chapters available' : undefined"
+                :class="manifest?.chapters.length ? 'hover:bg-white/10' : 'opacity-40 cursor-not-allowed'"
+                :disabled="!manifest?.chapters.length"
+                :title="!manifest?.chapters.length ? t('reader.audiobook.noChaptersAvailable') : undefined"
                 @click="setEndOfChapterSleep"
               >
-                End of chapter
+                {{ t('reader.audiobook.endOfChapter') }}
               </button>
               <template v-if="sleepTimerActive">
                 <div class="border-t border-white/10 my-1" />
@@ -1049,14 +1157,14 @@ onMounted(async () => {
                   class="text-sm text-left px-3 py-2 rounded-lg transition-colors hover:bg-white/10 text-white/70 w-full"
                   @click="extendSleepTimer"
                 >
-                  + 15 minutes
+                  {{ t('reader.audiobook.extend15') }}
                 </button>
                 <button
                   class="text-sm text-left px-3 py-2 rounded-lg transition-colors hover:bg-white/10 text-red-400 w-full"
                   @click="cancelSleepTimer"
                 >
-                  Cancel
-                  <span v-if="sleepTimerDisplay && !sleepAtChapterEnd">({{ sleepTimerDisplay }} left)</span>
+                  {{ t('common.cancel') }}
+                  <span v-if="sleepTimerDisplay && !sleepAtChapterEnd">{{ t('reader.audiobook.timeLeft', { time: sleepTimerDisplay }) }}</span>
                 </button>
               </template>
             </div>
@@ -1068,7 +1176,7 @@ onMounted(async () => {
       <Transition name="fade">
         <div v-if="showSpeedPicker" class="absolute inset-0 z-30" @click="showSpeedPicker = false">
           <div class="absolute bg-black/85 backdrop-blur-xl border border-white/10 rounded-2xl p-3 shadow-2xl" :style="speedPopoverStyle" @click.stop>
-            <p class="text-[10px] font-semibold text-white/50 uppercase tracking-widest px-2 mb-2">Playback speed</p>
+            <p class="text-[10px] font-semibold text-white/50 uppercase tracking-widest px-2 mb-2">{{ t('reader.audiobook.playbackSpeed') }}</p>
             <!-- Fine-grained stepper -->
             <div class="flex items-center justify-between px-2 mb-2 gap-2">
               <button
@@ -1106,7 +1214,7 @@ onMounted(async () => {
 
       <!-- Chapter sheet backdrop -->
       <Transition name="fade">
-        <div v-if="showChapters" class="absolute inset-0 z-20 bg-black/40" @click="showChapters = false" />
+        <div v-if="showChapters" class="absolute inset-0 z-20 bg-scrim" @click="showChapters = false" />
       </Transition>
 
       <!-- Chapter / Bookmarks sheet (slide up) -->
@@ -1123,14 +1231,14 @@ onMounted(async () => {
                 :class="chaptersTab === 'chapters' ? 'bg-primary/25 text-primary' : 'text-white/50 hover:text-white/80 hover:bg-white/10'"
                 @click="chaptersTab = 'chapters'"
               >
-                Chapters
+                {{ t('reader.audiobook.chapters') }}
               </button>
               <button
                 class="px-3 py-1.5 rounded-full text-xs font-semibold transition-colors"
                 :class="chaptersTab === 'bookmarks' ? 'bg-primary/25 text-primary' : 'text-white/50 hover:text-white/80 hover:bg-white/10'"
                 @click="chaptersTab = 'bookmarks'"
               >
-                Bookmarks
+                {{ t('reader.audiobook.bookmarks') }}
               </button>
             </div>
             <button class="p-1.5 hover:bg-white/10 rounded-full transition-colors" @click="showChapters = false">
@@ -1140,9 +1248,9 @@ onMounted(async () => {
 
           <!-- Chapters list -->
           <div v-if="chaptersTab === 'chapters'" class="flex-1 overflow-y-auto">
-            <div v-if="detail.audioMetadata?.chapters?.length">
+            <div v-if="manifest?.chapters.length">
               <button
-                v-for="(chapter, i) in detail.audioMetadata.chapters"
+                v-for="(chapter, i) in manifest.chapters"
                 :key="chapter.startMs"
                 class="w-full text-left px-5 py-3 hover:bg-white/10 transition-colors text-sm"
                 :class="currentChapter?.startMs === chapter.startMs ? 'text-white font-semibold' : 'text-white/65'"
@@ -1155,7 +1263,7 @@ onMounted(async () => {
                 </span>
               </button>
             </div>
-            <p v-else class="text-sm text-white/45 px-5 py-6 text-center">No chapters available.</p>
+            <p v-else class="text-sm text-white/45 px-5 py-6 text-center">{{ t('reader.audiobook.noChapters') }}</p>
           </div>
 
           <!-- Bookmarks list -->
@@ -1168,7 +1276,7 @@ onMounted(async () => {
               >
                 <button class="flex-1 text-left min-w-0" @click="seekToBookmark(bm)">
                   <span class="block text-sm text-white truncate">{{ bm.title }}</span>
-                  <span class="text-xs text-white/35 tabular-nums">{{ formatTime(bm.positionSeconds) }}</span>
+                  <span class="text-xs text-white/35 tabular-nums">{{ formatTime(bm.positionMs / 1000) }}</span>
                 </button>
                 <button
                   class="opacity-0 group-hover:opacity-100 p-1.5 rounded-full hover:bg-white/10 text-white/50 hover:text-red-400 transition-all shrink-0"
@@ -1179,8 +1287,8 @@ onMounted(async () => {
               </div>
             </div>
             <div v-else class="px-5 py-8 text-center">
-              <p class="text-sm text-white/45 mb-3">No bookmarks yet.</p>
-              <p class="text-xs text-white/30">Tap the bookmark icon at the top to save your current position.</p>
+              <p class="text-sm text-white/45 mb-3">{{ t('reader.audiobook.noBookmarks') }}</p>
+              <p class="text-xs text-white/30">{{ t('reader.audiobook.noBookmarksHint') }}</p>
             </div>
           </div>
         </div>
@@ -1188,7 +1296,7 @@ onMounted(async () => {
 
       <!-- Settings sheet backdrop -->
       <Transition name="fade">
-        <div v-if="showSettings" class="absolute inset-0 z-20 bg-black/40" @click="showSettings = false" />
+        <div v-if="showSettings" class="absolute inset-0 z-20 bg-scrim" @click="showSettings = false" />
       </Transition>
 
       <!-- Settings sheet (slide up) -->
@@ -1198,13 +1306,13 @@ onMounted(async () => {
           class="absolute inset-x-0 bottom-0 z-30 mx-auto bg-black/80 backdrop-blur-2xl rounded-t-2xl border-t border-white/10 shadow-2xl p-5 md:max-w-lg md:mb-6 md:rounded-2xl md:border"
         >
           <div class="flex items-center justify-between mb-5">
-            <p class="font-semibold text-sm">Player settings</p>
+            <p class="font-semibold text-sm">{{ t('reader.audiobook.playerSettings') }}</p>
             <button class="p-1.5 hover:bg-white/10 rounded-full transition-colors" @click="showSettings = false">
               <X class="w-4 h-4" />
             </button>
           </div>
           <div class="mb-4">
-            <p class="text-[10px] font-semibold text-white/45 uppercase tracking-widest mb-2.5">Skip back</p>
+            <p class="text-[10px] font-semibold text-white/45 uppercase tracking-widest mb-2.5">{{ t('reader.audiobook.skipBack') }}</p>
             <div class="flex gap-2">
               <button
                 v-for="secs in [5, 10, 15, 30]"
@@ -1218,7 +1326,7 @@ onMounted(async () => {
             </div>
           </div>
           <div class="mb-4">
-            <p class="text-[10px] font-semibold text-white/45 uppercase tracking-widest mb-2.5">Skip forward</p>
+            <p class="text-[10px] font-semibold text-white/45 uppercase tracking-widest mb-2.5">{{ t('reader.audiobook.skipForward') }}</p>
             <div class="flex gap-2">
               <button
                 v-for="secs in [10, 15, 30, 60]"
@@ -1232,7 +1340,7 @@ onMounted(async () => {
             </div>
           </div>
           <div>
-            <p class="text-[10px] font-semibold text-white/45 uppercase tracking-widest mb-2.5">Volume</p>
+            <p class="text-[10px] font-semibold text-white/45 uppercase tracking-widest mb-2.5">{{ t('reader.audiobook.volume') }}</p>
             <div class="flex items-center gap-3">
               <VolumeX v-if="settings.volume.value === 0" class="w-4 h-4 text-white/55 shrink-0" />
               <Volume1 v-else-if="settings.volume.value < 0.5" class="w-4 h-4 text-white/55 shrink-0" />

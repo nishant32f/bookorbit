@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   readCount: number
@@ -15,7 +18,7 @@ const percentage = computed(() => {
 
 const barColorClass = computed(() => {
   if (percentage.value === 0) return 'bg-muted-foreground/30'
-  if (percentage.value >= 100) return 'bg-green-500'
+  if (percentage.value >= 100) return 'bg-success'
   return 'bg-primary'
 })
 
@@ -28,6 +31,8 @@ const fillClass = computed(() => (props.flush ? 'rounded-none' : 'rounded-full')
     <div class="w-full overflow-hidden" :class="trackClass">
       <div class="h-full transition-all duration-300" :class="[barColorClass, fillClass]" :style="{ width: `${percentage}%` }" />
     </div>
-    <p v-if="!compact" class="mt-1 text-xs text-muted-foreground">{{ readCount }} of {{ totalCount }} read ({{ percentage }}%)</p>
+    <p v-if="!compact" class="mt-1 text-xs text-muted-foreground">
+      {{ t('series.completion.readOfTotal', { read: readCount, total: totalCount, percentage }) }}
+    </p>
   </div>
 </template>

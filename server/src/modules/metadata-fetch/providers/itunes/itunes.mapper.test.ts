@@ -16,6 +16,8 @@ describe('itunes.mapper', () => {
       trackViewUrl: 'https://books.apple.com/us/book/the-hobbit/id12345',
       sellerName: 'HarperCollins',
       languageCodesISO2A: ['EN'],
+      averageUserRating: 4.6,
+      userRatingCount: 789,
     };
 
     const mapped = mapITunesResult(result);
@@ -29,6 +31,8 @@ describe('itunes.mapper', () => {
     expect(mapped.publishedYear).toBe(1937);
     expect(mapped.language).toBe('EN');
     expect(mapped.genres).toEqual(['Fantasy', 'Adventure']);
+    expect(mapped.communityRating).toBe(4.6);
+    expect(mapped.communityRatingCount).toBe(789);
     expect(mapped.coverUrl).toBe('https://is1-ssl.mzstatic.com/image/thumb/Publication/v4/8a/d8/61/8ad861cd/9780547951973.jpg/10000x10000bb.jpg');
     expect(mapped.sourceUrl).toBe('https://books.apple.com/us/book/the-hobbit/id12345');
   });
@@ -104,5 +108,14 @@ describe('itunes.mapper', () => {
     };
 
     expect(() => mapITunesResult(result)).toThrow('iTunes result missing both trackId and collectionId');
+  });
+
+  it('states the cover shape from the kind of item, ebook jackets portrait and audiobooks square', () => {
+    const base: ITunesResult = { trackId: 1, trackName: 'Dune', artworkUrl100: 'https://is1-ssl.mzstatic.com/a/100x100bb.jpg' };
+
+    expect(mapITunesResult({ ...base, kind: 'ebook' }).coverShape).toBe('portrait');
+    expect(mapITunesResult({ ...base, kind: 'audiobook' }).coverShape).toBe('square');
+    expect(mapITunesResult({ ...base, wrapperType: 'audiobook' }).coverShape).toBe('square');
+    expect(mapITunesResult({ ...base, artworkUrl100: undefined, kind: 'ebook' }).coverShape).toBeUndefined();
   });
 });

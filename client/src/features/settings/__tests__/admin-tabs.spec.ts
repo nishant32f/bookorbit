@@ -3,12 +3,16 @@ import { ADMIN_TABS, ADMIN_TAB_INFO, normalizeAdminTab } from '../lib/admin-tabs
 
 describe('admin-tabs', () => {
   describe('ADMIN_TABS', () => {
-    it('contains exactly users, magic-links, and oidc', () => {
-      expect(ADMIN_TABS).toEqual(['users', 'magic-links', 'oidc'])
+    it('contains exactly users, account activity, oidc, magic-links, server-fonts, tts, and api-keys', () => {
+      expect(ADMIN_TABS).toEqual(['users', 'account-activity', 'oidc', 'magic-links', 'server-fonts', 'tts', 'api-keys'])
     })
 
-    it('has length 3', () => {
-      expect(ADMIN_TABS.length).toBe(3)
+    it('has length 7', () => {
+      expect(ADMIN_TABS.length).toBe(7)
+    })
+
+    it('places server-fonts immediately after magic-links', () => {
+      expect(ADMIN_TABS.indexOf('server-fonts')).toBe(ADMIN_TABS.indexOf('magic-links') + 1)
     })
   })
 
@@ -19,15 +23,9 @@ describe('admin-tabs', () => {
       }
     })
 
-    it('every entry has navLabel, titleLabel, subtitle, and permission', () => {
+    it('every entry has a permission', () => {
       for (const tab of ADMIN_TABS) {
         const info = ADMIN_TAB_INFO[tab]
-        expect(typeof info.navLabel).toBe('string')
-        expect(info.navLabel.length).toBeGreaterThan(0)
-        expect(typeof info.titleLabel).toBe('string')
-        expect(info.titleLabel.length).toBeGreaterThan(0)
-        expect(typeof info.subtitle).toBe('string')
-        expect(info.subtitle.length).toBeGreaterThan(0)
         expect(info.permission === null || typeof info.permission === 'string').toBe(true)
       }
     })
@@ -40,23 +38,23 @@ describe('admin-tabs', () => {
       expect(ADMIN_TAB_INFO.oidc.permission).toBe('manage_app_settings')
     })
 
+    it('account activity entry has view_user_activity permission', () => {
+      expect(ADMIN_TAB_INFO['account-activity'].permission).toBe('view_user_activity')
+      expect(ADMIN_TAB_INFO['account-activity'].titleKey).toBe('titles.admin.account-activity')
+    })
+
     it('magic-links entry is superuser-only', () => {
       expect(ADMIN_TAB_INFO['magic-links'].permission).toBeNull()
     })
 
-    it('users entry has correct labels', () => {
-      expect(ADMIN_TAB_INFO.users.navLabel).toBe('Users')
-      expect(ADMIN_TAB_INFO.users.titleLabel).toBe('Users')
+    it('server-fonts entry has manage_app_settings permission', () => {
+      expect(ADMIN_TAB_INFO['server-fonts'].permission).toBe('manage_app_settings')
+      expect(ADMIN_TAB_INFO['server-fonts'].titleKey).toBe('titles.admin.server-fonts')
     })
 
-    it('magic-links entry has correct labels', () => {
-      expect(ADMIN_TAB_INFO['magic-links'].navLabel).toBe('Magic Links')
-      expect(ADMIN_TAB_INFO['magic-links'].titleLabel).toBe('Magic Links')
-    })
-
-    it('oidc entry has correct labels', () => {
-      expect(ADMIN_TAB_INFO.oidc.navLabel).toBe('OIDC / SSO')
-      expect(ADMIN_TAB_INFO.oidc.titleLabel).toBe('OIDC / SSO')
+    it('tts entry has manage_app_settings permission', () => {
+      expect(ADMIN_TAB_INFO.tts.permission).toBe('manage_app_settings')
+      expect(ADMIN_TAB_INFO.tts.titleKey).toBe('titles.admin.tts')
     })
   })
 
@@ -89,8 +87,20 @@ describe('admin-tabs', () => {
       expect(normalizeAdminTab('oidc')).toBe('oidc')
     })
 
+    it('returns account-activity when requested', () => {
+      expect(normalizeAdminTab('account-activity')).toBe('account-activity')
+    })
+
     it('returns magic-links when given "magic-links"', () => {
       expect(normalizeAdminTab('magic-links')).toBe('magic-links')
+    })
+
+    it('returns server-fonts when given "server-fonts"', () => {
+      expect(normalizeAdminTab('server-fonts')).toBe('server-fonts')
+    })
+
+    it('returns tts when given "tts"', () => {
+      expect(normalizeAdminTab('tts')).toBe('tts')
     })
 
     it('is case-sensitive (Users is not valid)', () => {

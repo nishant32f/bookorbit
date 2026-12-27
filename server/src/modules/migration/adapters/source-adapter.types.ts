@@ -1,3 +1,5 @@
+import type { AudiobookChapter } from '@bookorbit/types';
+
 export interface SourceValidationResult {
   ok: boolean;
   sourceType: string;
@@ -37,6 +39,8 @@ export interface SourceBookFile {
   fileName: string | null;
   fileSubPath: string | null;
   durationSeconds: number | null;
+  format?: string | null;
+  sortOrder?: number | null;
 }
 
 export interface SourceBook {
@@ -50,22 +54,26 @@ export interface SourceBook {
   subtitle: string | null;
   isbn10: string | null;
   isbn13: string | null;
+  asin?: string | null;
   description: string | null;
   publisher: string | null;
   publishedYear: number | null;
   language: string | null;
   pageCount?: number | null;
   seriesName?: string | null;
-  seriesIndex?: number | null;
+  seriesIndex?: string | null;
   rating?: number | null;
   googleBooksId?: string | null;
   goodreadsId?: string | null;
   amazonId?: string | null;
   hardcoverId?: string | null;
+  koboId?: string | null;
   audibleId?: string | null;
   comicvineId?: string | null;
   durationSeconds?: number | null;
   abridged?: boolean | null;
+  /** Book-timeline chapters, whole milliseconds. */
+  chapters?: AudiobookChapter[] | null;
   authors?: SourceContributor[];
   narrators?: SourceContributor[];
   filePath: string | null;
@@ -81,6 +89,7 @@ export interface SourceUserBookStatus {
   sourceBookId: string;
   status: string | null;
   percentage: number | null;
+  rating?: number | null;
   startedAt: string | null;
   finishedAt: string | null;
   updatedAt: string | null;
@@ -96,6 +105,19 @@ export interface SourceUserFileProgress {
   pageNumber: number | null;
   positionSeconds: number | null;
   updatedAt: string | null;
+}
+
+export interface SourceReadingSession {
+  sourceSessionId: string;
+  sourceUserId: string;
+  sourceBookId: string;
+  bookType: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  durationSeconds: number | null;
+  progressDelta: number | null;
+  endProgress: number | null;
+  createdAt: string | null;
 }
 
 export interface SourceBookmark {
@@ -132,6 +154,7 @@ export interface SourceShelfBook {
   sourceShelfId: string;
   sourceUserId: string;
   sourceBookId: string;
+  position?: number | null;
 }
 
 export interface SourceExportDomains {
@@ -142,6 +165,7 @@ export interface SourceExportDomains {
   tags: boolean;
   userBookStatuses: boolean;
   readingProgress: boolean;
+  readingSessions: boolean;
   bookmarks: boolean;
   annotations: boolean;
   shelves: boolean;
@@ -153,6 +177,7 @@ export interface SourceExportData {
   books: SourceBook[];
   userBookStatuses: SourceUserBookStatus[];
   userFileProgress: SourceUserFileProgress[];
+  readingSessions: SourceReadingSession[];
   bookmarks: SourceBookmark[];
   annotations: SourceAnnotation[];
   shelves: SourceShelf[];

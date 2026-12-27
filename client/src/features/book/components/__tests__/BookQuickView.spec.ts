@@ -29,8 +29,18 @@ vi.mock('vue-router', async (importOriginal) => {
   }
 })
 
+vi.mock('@/features/library/composables/useLibraries', () => ({
+  useLibraries: () => ({
+    libraries: ref([
+      { id: 1, accessLevel: 'editor' },
+      { id: 2, accessLevel: 'viewer' },
+    ]),
+  }),
+}))
+
 vi.mock('@/features/auth/composables/usePermissions', () => ({
   usePermissions: () => ({
+    isSuperuser: { value: false },
     hasPermission: (name: string) => {
       if (name === 'library_delete_books') return permissionState.canDelete
       if (name === 'library_edit_metadata') return permissionState.canEditMetadata
@@ -69,19 +79,28 @@ function makeDetail(overrides: Partial<BookDetail> = {}): BookDetail {
     status: 'present',
     folderPath: '/books',
     addedAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: null,
     title: 'Quick View Book',
     subtitle: null,
     description: null,
     isbn10: null,
     isbn13: null,
     publisher: null,
+    publishedDate: null,
     publishedYear: null,
     language: null,
     pageCount: null,
     seriesName: null,
     seriesIndex: null,
     rating: null,
+    personalNote: null,
+    personalNoteUpdatedAt: null,
+    communityRatings: [],
     coverSource: null,
+    coverMedia: [],
+    covers: { ebook: null, audio: null },
+    coverVersion: 'legacy:2026-01-01T00:00:00.000Z',
+    hardcoverEditionId: null,
     providerIds: {},
     authors: [],
     genres: [],
@@ -102,8 +121,20 @@ function makeDetail(overrides: Partial<BookDetail> = {}): BookDetail {
     metadataScore: null,
     readStatus: null,
     audioMetadata: null,
+    readAloudSync: {
+      mode: 'auto',
+      state: 'unavailable',
+      unavailableReason: 'no_media_overlay_epub',
+      overlayFileId: null,
+      audioDurationSeconds: null,
+      overlayDurationSeconds: null,
+      durationDifferenceSeconds: null,
+      durationDifferenceRatio: null,
+      koreaderDownloadAvailable: false,
+    },
     formatPriority: [],
     comicMetadata: null,
+    customMetadata: [],
     lockedFields: [],
     collections: [],
     ...overrides,
@@ -199,6 +230,13 @@ describe('BookQuickView', () => {
     expect(wrapper.find('[data-testid="quick-view-action-delete"]').exists()).toBe(false)
   })
 
+  it('hides delete action in a Viewer library even with the global permission', () => {
+    detailRef.value = makeDetail({ libraryId: 2 })
+    const wrapper = mount(BookQuickView, { props: { open: true, bookId: 42 }, global: globalStubs })
+
+    expect(wrapper.find('[data-testid="quick-view-action-delete"]').exists()).toBe(false)
+  })
+
   it('renders RanobeDB provider icon link', () => {
     detailRef.value = makeDetail({
       providerIds: {
@@ -218,6 +256,39 @@ describe('BookQuickView', () => {
     expect(ranobedbLink.exists()).toBe(true)
     expect(ranobedbLink.attributes('href')).toBe('https://ranobedb.org/book/1287')
     expect(ranobedbLink.find('img[alt="RanobeDB"][src="/assets/provider-icons/ranobedb.svg"]').exists()).toBe(true)
+  })
+
+  it('renders a direct ComicVine issue link with the monogram fallback', () => {
+    detailRef.value = makeDetail({ providerIds: { comicvine: '1126983' } })
+
+    const wrapper = mount(BookQuickView, {
+      props: { open: true, bookId: 42 },
+      global: globalStubs,
+    })
+
+    const comicVineLink = wrapper.find('a[title="Open in ComicVine"]')
+    expect(comicVineLink.exists()).toBe(true)
+    expect(comicVineLink.attributes()).toMatchObject({
+      href: 'https://comicvine.gamespot.com/issue/4000-1126983/',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+    })
+    expect(comicVineLink.find('img').exists()).toBe(false)
+    expect(comicVineLink.text()).toBe('CV')
+  })
+
+  it('renders Libro.fm provider icon link', () => {
+    detailRef.value = makeDetail({ providerIds: { librofm: '9781234567890' } })
+
+    const wrapper = mount(BookQuickView, {
+      props: { open: true, bookId: 42 },
+      global: globalStubs,
+    })
+
+    const libroFmLink = wrapper.find('a[title="Open in Libro.fm"]')
+    expect(libroFmLink.exists()).toBe(true)
+    expect(libroFmLink.attributes('href')).toBe('https://libro.fm/audiobooks/9781234567890')
+    expect(libroFmLink.find('img[alt="Libro.fm"][src="/assets/provider-icons/librofm.svg"]').exists()).toBe(true)
   })
 
   it('shrinks natural-bottom quick-view cover to the loaded cover ratio', async () => {

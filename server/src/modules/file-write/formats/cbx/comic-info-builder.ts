@@ -2,14 +2,70 @@ import { XMLParser, XMLBuilder } from 'fast-xml-parser';
 
 import type { BookWritePayload, BookWritePayloadKey } from '../../interfaces/book-write-payload.interface';
 import { COMIC_INFO_MANAGED_NOTES_KEYS, COMIC_INFO_PROVIDER_ID_KEYS, COMIC_INFO_PROVIDER_WEB_URL_BUILDERS } from '../../file-write.constants';
+import { identifyComicInfoLink, splitComicInfoWeb } from '../../../../common/utils/comic-info-web.utils';
+import { htmlToPlainText } from '../../../../common/utils/html-to-text.utils';
+import { parsePublishedDateKey } from '../../../../common/utils/published-date.utils';
+import { isRunYearQualifiedName } from '../../../../common/utils/series-run-year.utils';
 
 type ComicInfoObject = Record<string, unknown>;
 
+// ComicInfo elements are an xs:sequence, so a document only validates when they appear in this
+// order. Listed per v2.1; v2.0 is the same order minus the elements it does not define.
+const COMIC_INFO_ELEMENT_ORDER = [
+  'Title',
+  'Series',
+  'Number',
+  'Count',
+  'Volume',
+  'AlternateSeries',
+  'AlternateNumber',
+  'AlternateCount',
+  'Summary',
+  'Notes',
+  'Year',
+  'Month',
+  'Day',
+  'Writer',
+  'Penciller',
+  'Inker',
+  'Colorist',
+  'Letterer',
+  'CoverArtist',
+  'Editor',
+  'Translator',
+  'Publisher',
+  'Imprint',
+  'Genre',
+  'Tags',
+  'Web',
+  'PageCount',
+  'LanguageISO',
+  'Format',
+  'BlackAndWhite',
+  'Manga',
+  'Characters',
+  'Teams',
+  'Locations',
+  'ScanInformation',
+  'StoryArc',
+  'StoryArcNumber',
+  'SeriesGroup',
+  'AgeRating',
+  'Pages',
+  'CommunityRating',
+  'MainCharacterOrTeam',
+  'Review',
+  'GTIN',
+] as const;
+
+// Elements BookOrbit does not manage go back exactly as they were read: parsed as numbers, "001" would
+// return as "1", and an undecoded "&#233;" would be escaped a second time.
 const PARSER = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
-  parseTagValue: true,
+  parseTagValue: false,
   trimValues: true,
+  htmlEntities: true,
 });
 
 const BUILDER = new XMLBuilder({
@@ -36,13 +92,13 @@ export function buildComicInfoXml(existingXml: string | null, payload: BookWrite
   const info: ComicInfoObject = existingXml ? parseComicInfoXml(existingXml) : {};
 
   setComicInfoField(info, fieldMask, 'title', 'Title', payload.title);
-  setComicInfoField(info, fieldMask, 'description', 'Summary', payload.description, stripHtml);
+  setComicInfoField(info, fieldMask, 'description', 'Summary', payload.description, htmlToPlainText);
   setComicInfoField(info, fieldMask, 'publisher', 'Publisher', payload.publisher);
-  setComicInfoField(info, fieldMask, 'seriesName', 'Series', payload.seriesName);
+  setSeriesField(info, fieldMask, payload.seriesName);
   setIssueNumberField(info, fieldMask, payload);
-  setComicInfoField(info, fieldMask, 'comicVolumeName', 'Volume', payload.comicVolumeName);
-  setComicInfoField(info, fieldMask, 'publishedYear', 'Year', payload.publishedYear);
-  setComicInfoField(info, fieldMask, 'pageCount', 'PageCount', payload.pageCount);
+  setVolumeField(info, fieldMask, payload);
+  setComicInfoPublicationDate(info, fieldMask, payload);
+  setComicInfoField(info, fieldMask, 'pageCount', 'PageCount', parseComicInfoInteger(payload.pageCount));
   setComicInfoField(info, fieldMask, 'language', 'LanguageISO', payload.language);
   setComicInfoField(info, fieldMask, 'authors', 'Writer', payload.authors?.length ? payload.authors.map((a) => a.name).join(', ') : null);
   setComicInfoField(info, fieldMask, 'genres', 'Genre', payload.genres?.length ? payload.genres.join(', ') : null);
@@ -61,9 +117,9 @@ export function buildComicInfoXml(existingXml: string | null, payload: BookWrite
 
   const hasProviderSelection = COMIC_INFO_PROVIDER_ID_KEYS.some((key) => fieldMask.has(key));
   if (hasProviderSelection) {
-    const webUrl = resolveWebUrl(payload, fieldMask);
-    if (webUrl != null) {
-      info['Web'] = webUrl;
+    const links = resolveWebLinks(typeof info['Web'] === 'string' ? info['Web'] : null, payload, fieldMask);
+    if (links.length > 0) {
+      info['Web'] = links.join(' ');
     } else {
       delete info['Web'];
     }
@@ -85,28 +141,95 @@ export function buildComicInfoXml(existingXml: string | null, payload: BookWrite
     info['@_xmlns:xsd'] = 'http://www.w3.org/2001/XMLSchema';
   }
 
-  const xmlBody = BUILDER.build({ ComicInfo: info });
+  const xmlBody = BUILDER.build({ ComicInfo: orderComicInfoElements(info) });
   return `<?xml version="1.0" encoding="UTF-8"?>\n${xmlBody}`;
 }
 
-function stripHtml(html: string): string {
-  return html
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
+function orderComicInfoElements(info: ComicInfoObject): ComicInfoObject {
+  const ordered: ComicInfoObject = {};
+
+  for (const [key, value] of Object.entries(info)) {
+    if (key.startsWith('@_')) ordered[key] = value;
+  }
+  for (const key of COMIC_INFO_ELEMENT_ORDER) {
+    if (key in info) ordered[key] = info[key];
+  }
+  for (const [key, value] of Object.entries(info)) {
+    if (!(key in ordered)) ordered[key] = value;
+  }
+
+  return ordered;
 }
 
-function formatSeriesIndex(val: number): string {
-  return val % 1 === 0 ? String(Math.trunc(val)) : String(val);
+function parseComicInfoInteger(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value !== 'string') return null;
+
+  const trimmed = value.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return null;
+
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
+function setNumericComicInfoElement(info: ComicInfoObject, comicInfoKey: string, value: number | null): void {
+  if (value == null) {
+    delete info[comicInfoKey];
+    return;
+  }
+  info[comicInfoKey] = value;
+}
+
+// BookOrbit and ComicInfo both count to five. Only an import stores a higher value, from a ten-point scale.
 function formatRating(val: number): string {
-  return Math.min(5.0, Math.max(0.0, val / 2.0)).toFixed(1);
+  return Math.min(5, Math.max(0, val > 5 ? val / 2 : val)).toFixed(1);
+}
+
+function setSeriesField(info: ComicInfoObject, fieldMask: Set<BookWritePayloadKey>, seriesName: BookWritePayload['seriesName']): void {
+  const existing = info['Series'];
+  // Appending BookOrbit's run year would change how other readers identify this series.
+  if (typeof existing === 'string' && isRunYearQualifiedName(seriesName, existing)) return;
+  setComicInfoField(info, fieldMask, 'seriesName', 'Series', seriesName);
+}
+
+function setVolumeField(info: ComicInfoObject, fieldMask: Set<BookWritePayloadKey>, payload: BookWritePayload): void {
+  // <Volume> is xs:int, but comicVolumeName holds a ComicVine volume name, which is usually a title
+  // ("Bone"). Emitting that makes strict readers discard the whole document, so keep only integers,
+  // and let a number the file already has stand when there is none to replace it with.
+  const volume = parseComicInfoInteger(payload.comicVolumeName);
+  if (volume === null && payload.comicVolumeName?.trim() && parseComicInfoInteger(info['Volume']) !== null) return;
+  setComicInfoField(info, fieldMask, 'comicVolumeName', 'Volume', volume);
+}
+
+function setComicInfoPublicationDate(info: ComicInfoObject, fieldMask: Set<BookWritePayloadKey>, payload: BookWritePayload): void {
+  const shouldWrite = fieldMask.has('publishedDate') || fieldMask.has('publishedYear');
+  if (!shouldWrite) return;
+  if (payload.publishedDate) {
+    setNumericComicInfoElement(info, 'Year', parseComicInfoInteger(payload.publishedDate.slice(0, 4)));
+    setNumericComicInfoElement(info, 'Month', parseComicInfoInteger(payload.publishedDate.slice(5, 7)));
+    if (payload.publishedDatePrecision === 'month') delete info['Day'];
+    else setNumericComicInfoElement(info, 'Day', parseComicInfoInteger(payload.publishedDate.slice(8, 10)));
+    return;
+  }
+  if (payload.publishedYear != null) {
+    const year = parseComicInfoInteger(payload.publishedYear);
+    // A month without a day is no date BookOrbit can store, so it belongs to the file while the year stands.
+    const keepsPartialDate = year !== null && parseComicInfoInteger(info['Year']) === year && !hasCompleteDate(info);
+    setNumericComicInfoElement(info, 'Year', year);
+    if (keepsPartialDate) return;
+    delete info['Month'];
+    delete info['Day'];
+    return;
+  }
+  delete info['Year'];
+  delete info['Month'];
+  delete info['Day'];
+}
+
+function hasCompleteDate(info: ComicInfoObject): boolean {
+  const [year, month, day] = ['Year', 'Month', 'Day'].map((key) => parseComicInfoInteger(info[key]));
+  if (year == null || month == null || day == null) return false;
+  return parsePublishedDateKey(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`) != null;
 }
 
 function setIssueNumberField(info: ComicInfoObject, fieldMask: Set<BookWritePayloadKey>, payload: BookWritePayload): void {
@@ -122,17 +245,24 @@ function setIssueNumberField(info: ComicInfoObject, fieldMask: Set<BookWritePayl
     }
   }
 
-  setComicInfoField(info, fieldMask, 'seriesIndex', 'Number', payload.seriesIndex, formatSeriesIndex);
+  setComicInfoField(info, fieldMask, 'seriesIndex', 'Number', payload.seriesIndex);
 }
 
-function resolveWebUrl(payload: BookWritePayload, fieldMask: Set<BookWritePayloadKey>): string | null {
-  for (const key of COMIC_INFO_PROVIDER_ID_KEYS) {
-    if (!fieldMask.has(key)) continue;
-    const value = payload[key];
-    if (typeof value !== 'string' || value === '') continue;
-    return COMIC_INFO_PROVIDER_WEB_URL_BUILDERS[key](value);
+/**
+ * The links Web ends up with: every link the file has, except one to a provider record the book no
+ * longer points at, led by the book's own provider link when the file has none for that provider.
+ */
+function resolveWebLinks(existing: string | null, payload: BookWritePayload, fieldMask: Set<BookWritePayloadKey>): string[] {
+  const links = splitComicInfoWeb(existing).filter((link) => {
+    const provider = identifyComicInfoLink(link);
+    return provider === null || !fieldMask.has(provider.key) || payload[provider.key] === provider.id;
+  });
+
+  const key = COMIC_INFO_PROVIDER_ID_KEYS.find((candidate) => fieldMask.has(candidate) && payload[candidate]);
+  if (key && !links.some((link) => identifyComicInfoLink(link)?.key === key)) {
+    links.unshift(COMIC_INFO_PROVIDER_WEB_URL_BUILDERS[key](payload[key]!));
   }
-  return null;
+  return links;
 }
 
 function buildNotes(existing: string | null, payload: BookWritePayload, fieldMask: Set<BookWritePayloadKey>): string | null {

@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, rm, writeFile, chmod } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
-import { findBookCandidates, buildSingleBookCandidate, findLooseFileCandidates, clampIno, BookCandidate } from './walk';
+import { findBookCandidates, buildSingleBookCandidate, findLooseFileCandidates, earliestContentTime, BookCandidate, FileStat } from './walk';
+import type { FileRole } from './classify';
 
 let suiteRoot: string;
 let root: string;
@@ -378,15 +379,31 @@ describe('disc folder flattening', () => {
     expect(candidates[0].files).toHaveLength(3);
   });
 
-  it('flattens Disc, Disk, Part, Side patterns', async () => {
+  it('orders tracks disc by disc when the discs reuse file names', async () => {
+    await file('Book/CD 2/01.mp3');
+    await file('Book/CD 1/02.mp3');
+    await file('Book/CD 10/01.mp3');
+    await file('Book/CD 1/01.mp3');
+    await file('Book/CD 2/02.mp3');
+
+    const { candidates } = await findBookCandidates(root);
+    const expected = ['CD 1/01.mp3', 'CD 1/02.mp3', 'CD 2/01.mp3', 'CD 2/02.mp3', 'CD 10/01.mp3'].map((name) => join(root, 'Book', name));
+    expect(candidates[0].files.map((f) => f.absolutePath)).toEqual(expected);
+
+    const single = await buildSingleBookCandidate(join(root, 'Book'), root);
+    expect(single?.files.map((f) => f.absolutePath)).toEqual(expected);
+  });
+
+  it('flattens Disc, Disk, Part, Pt, Side patterns', async () => {
     await file('MultiDisc/Disc 1/track-01.mp3');
     await file('MultiDisc/Disk 2/track-02.mp3');
     await file('MultiDisc/Part 3/track-03.mp3');
-    await file('MultiDisc/Side A/track-04.mp3');
+    await file('MultiDisc/Pt 04/track-04.mp3');
+    await file('MultiDisc/Side A/track-05.mp3');
 
     const { candidates } = await findBookCandidates(root);
     expect(candidates).toHaveLength(1);
-    expect(candidates[0].files).toHaveLength(4);
+    expect(candidates[0].files).toHaveLength(5);
   });
 
   it('does NOT flatten directories that do not match the disc pattern', async () => {
@@ -395,6 +412,28 @@ describe('disc folder flattening', () => {
 
     const { candidates } = await findBookCandidates(root);
     expect(candidates).toHaveLength(2);
+  });
+
+  it("never folds a library folder whose own name looks like a disc folder, such as unRAID's disk1", async () => {
+    await file('disk1/Dune.epub');
+    await file('disk1/Emma.epub');
+    await file('disk1/Saga/Saga 001.cbz');
+    const library = join(root, 'disk1');
+
+    const { candidates } = await findBookCandidates(library);
+
+    expect(candidatePaths(candidates)).toEqual([join(library, 'Dune.epub'), join(library, 'Emma.epub'), join(library, 'Saga')]);
+  });
+
+  it('still reads disc folders directly inside a disc-named library folder as loose files', async () => {
+    await file('Part 1/Intro.mp3');
+    await file('Part 1/CD 1/01.mp3');
+    await file('Part 1/CD 1/02.mp3');
+    const library = join(root, 'Part 1');
+
+    const { candidates } = await findBookCandidates(library);
+
+    expect(candidatePaths(candidates)).toEqual([join(library, 'CD 1', '01.mp3'), join(library, 'CD 1', '02.mp3'), join(library, 'Intro.mp3')]);
   });
 
   it('does NOT treat names like "Discography" as disc directories', async () => {
@@ -736,11 +775,11 @@ describe('findLooseFileCandidates — FileStat fields', () => {
     expect(candidates[0].files[0].mtime).toBeInstanceOf(Date);
   });
 
-  it('candidate file has a numeric inode', async () => {
+  it('candidate file has a bigint inode', async () => {
     await file('book.epub');
 
     const { candidates } = await findLooseFileCandidates(root);
-    expect(typeof candidates[0].files[0].ino).toBe('number');
+    expect(typeof candidates[0].files[0].ino).toBe('bigint');
   });
 });
 
@@ -951,43 +990,67 @@ describe('incremental scan — findLooseFileCandidates', () => {
   });
 });
 
-// ── clampIno ─────────────────────────────────────────────────────────────────
+// ── earliestContentTime ───────────────────────────────────────────────────────
 
-describe('clampIno', () => {
-  it('passes through zero unchanged', () => {
-    expect(clampIno(0n)).toBe(0);
+describe('earliestContentTime', () => {
+  function fs(role: FileRole, mtime: Date, birthtime: Date): FileStat {
+    return {
+      absolutePath: `/lib/${role}-${mtime.getTime()}-${birthtime.getTime()}`,
+      relPath: `${role}`,
+      ino: 1n,
+      sizeBytes: 10,
+      mtime,
+      birthtime,
+      format: 'epub',
+      role,
+    };
+  }
+
+  const d = (iso: string) => new Date(iso);
+
+  it('file_modified returns the earliest content-file mtime', () => {
+    const files = [
+      fs('content', d('2022-05-01T00:00:00Z'), d('2023-01-01T00:00:00Z')),
+      fs('content', d('2021-03-01T00:00:00Z'), d('2020-01-01T00:00:00Z')),
+    ];
+    expect(earliestContentTime(files, 'file_modified')).toEqual(d('2021-03-01T00:00:00Z'));
   });
 
-  it('passes through typical small filesystem inodes', () => {
-    expect(clampIno(1n)).toBe(1);
-    expect(clampIno(12345n)).toBe(12345);
-    expect(clampIno(1000000n)).toBe(1000000);
+  it('file_modified ignores non-content files', () => {
+    const files = [
+      fs('content', d('2022-05-01T00:00:00Z'), d('2022-05-01T00:00:00Z')),
+      fs('cover', d('2019-01-01T00:00:00Z'), d('2019-01-01T00:00:00Z')),
+      fs('metadata', d('2018-01-01T00:00:00Z'), d('2018-01-01T00:00:00Z')),
+    ];
+    expect(earliestContentTime(files, 'file_modified')).toEqual(d('2022-05-01T00:00:00Z'));
   });
 
-  it('passes through the maximum safe JS integer', () => {
-    expect(clampIno(BigInt(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+  it('file_created returns the earliest content-file birthtime', () => {
+    const files = [
+      fs('content', d('2022-05-01T00:00:00Z'), d('2020-06-01T00:00:00Z')),
+      fs('content', d('2021-03-01T00:00:00Z'), d('2019-02-01T00:00:00Z')),
+    ];
+    expect(earliestContentTime(files, 'file_created')).toEqual(d('2019-02-01T00:00:00Z'));
   });
 
-  it('clamps values one above the maximum safe JS integer to 0', () => {
-    expect(clampIno(BigInt(Number.MAX_SAFE_INTEGER) + 1n)).toBe(0);
+  it('file_created falls back to mtime when birthtime is epoch-0/invalid', () => {
+    const files = [fs('content', d('2021-03-01T00:00:00Z'), new Date(0))];
+    expect(earliestContentTime(files, 'file_created')).toEqual(d('2021-03-01T00:00:00Z'));
   });
 
-  it('clamps in-range 64-bit inodes that are precision-unsafe in JavaScript', () => {
-    // Exact inode reported in issue #84 on Unraid shfs
-    expect(clampIno(651896050678335552n)).toBe(0);
+  it('file_created compares per-file birthtime-or-mtime fallbacks across files', () => {
+    const files = [
+      // birthtime invalid -> falls back to its mtime (2021)
+      fs('content', d('2021-03-01T00:00:00Z'), new Date(0)),
+      // valid birthtime (2022) later than the other file's fallback mtime
+      fs('content', d('2024-01-01T00:00:00Z'), d('2022-01-01T00:00:00Z')),
+    ];
+    expect(earliestContentTime(files, 'file_created')).toEqual(d('2021-03-01T00:00:00Z'));
   });
 
-  it('clamps the exact MergerFS inode from the bug report to 0', () => {
-    // 17237992710316634000 is the unsigned 64-bit inode reported in the MergerFS issue
-    expect(clampIno(17237992710316634000n)).toBe(0);
-  });
-
-  it('clamps the maximum unsigned 64-bit inode (2^64 - 1) to 0', () => {
-    expect(clampIno(18446744073709551615n)).toBe(0);
-  });
-
-  it('returns a number type', () => {
-    expect(typeof clampIno(1n)).toBe('number');
-    expect(typeof clampIno(17237992710316634000n)).toBe('number');
+  it('returns undefined when no content file yields a usable time', () => {
+    const files = [fs('cover', d('2021-03-01T00:00:00Z'), d('2021-03-01T00:00:00Z')), fs('content', new Date(0), new Date(0))];
+    expect(earliestContentTime(files, 'file_modified')).toBeUndefined();
+    expect(earliestContentTime(files, 'file_created')).toBeUndefined();
   });
 });

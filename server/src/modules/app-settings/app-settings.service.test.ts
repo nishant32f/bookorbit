@@ -1,7 +1,13 @@
 import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
-import { DEFAULT_DOWNLOAD_PATTERN, DEFAULT_UPLOAD_PATTERN_BOOK_PER_FILE, DEFAULT_UPLOAD_PATTERN_BOOK_PER_FOLDER } from '@bookorbit/types';
+import {
+  DEFAULT_DOWNLOAD_PATTERN,
+  DEFAULT_METADATA_SCORE_WEIGHTS,
+  DEFAULT_UPLOAD_PATTERN_BOOK_PER_FILE,
+  DEFAULT_UPLOAD_PATTERN_BOOK_PER_FOLDER,
+  type MetadataScoreWeights,
+} from '@bookorbit/types';
 
 vi.mock('../../common/utils/ssrf.utils', () => ({
   ensureSafeUrl: vi.fn().mockImplementation((url: string) => Promise.resolve(new URL(url.replace(/\/$/, '')))),
@@ -17,8 +23,10 @@ function makeRepo(): jest.Mocked<AppSettingsRepository> {
     listPublic: vi.fn().mockResolvedValue([]),
     findByKey: vi.fn().mockResolvedValue(undefined),
     findMany: vi.fn().mockResolvedValue([]),
+    findExistingLibraryIds: vi.fn().mockResolvedValue([]),
     updateByKey: vi.fn().mockResolvedValue(null),
     upsert: vi.fn().mockResolvedValue(undefined),
+    upsertMany: vi.fn().mockResolvedValue(undefined),
   } as unknown as jest.Mocked<AppSettingsRepository>;
 }
 
@@ -40,7 +48,7 @@ describe('AppSettingsService', () => {
   beforeEach(() => {
     repo = makeRepo();
     config = makeConfig();
-    service = new AppSettingsService(repo, config);
+    service = new AppSettingsService(repo, config, { appDataPath: '/data', bookDockPath: '/data/book-dock', libraryBrowseRoot: '/' });
     vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
   });
@@ -71,6 +79,13 @@ describe('AppSettingsService', () => {
     });
   });
 
+  describe('setValue', () => {
+    it('upserts the key/value pair', async () => {
+      await service.setValue('achievements_backfill_signature', 'abc123');
+      expect(repo.upsert).toHaveBeenCalledWith('achievements_backfill_signature', 'abc123');
+    });
+  });
+
   describe('update', () => {
     it('returns updated setting', async () => {
       const setting = { key: 'allow_registration', value: 'true' };
@@ -82,6 +97,102 @@ describe('AppSettingsService', () => {
     it('throws NotFoundException when key does not exist', async () => {
       repo.updateByKey.mockResolvedValue(null);
       await expect(service.update('nonexistent_key', 'value')).rejects.toThrow(NotFoundException);
+    });
+
+    it.each([
+      'book_dock_paused',
+      'book_dock_auto_fetch_metadata',
+      'book_dock_auto_finalize_enabled',
+      'book_dock_auto_finalize_threshold',
+      'book_dock_auto_finalize_library_id',
+      'book_dock_auto_finalize_folder_id',
+      'book_dock_auto_finalize_metadata_mode',
+    ])('rejects %s so it cannot bypass the Book Dock validation', async (key) => {
+      await expect(service.update(key, 'anything')).rejects.toThrow(BadRequestException);
+      expect(repo.updateByKey).not.toHaveBeenCalled();
+    });
+
+    it.each(['ai.slots', 'ai.features', 'ai.budget', 'ai.privacy', 'ai.slot_health'])(
+      'rejects %s so it cannot bypass the AI settings validation',
+      async (key) => {
+        await expect(service.update(key, '{}')).rejects.toThrow(BadRequestException);
+        expect(repo.updateByKey).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('API key settings', () => {
+    it('defaults to keys on with no lifetime limit when nothing is stored', async () => {
+      repo.findMany.mockResolvedValue([] as never);
+      await expect(service.getApiKeySettings()).resolves.toEqual({ enabled: true, maxLifetimeDays: null });
+    });
+
+    it('reads a stored limit and ignores an invalid one', async () => {
+      repo.findMany.mockResolvedValue([
+        { key: 'api_keys_enabled', value: 'false' },
+        { key: 'api_keys_max_lifetime_days', value: '30' },
+      ] as never);
+      await expect(service.getApiKeySettings()).resolves.toEqual({ enabled: false, maxLifetimeDays: 30 });
+
+      repo.findMany.mockResolvedValue([{ key: 'api_keys_max_lifetime_days', value: 'soon' }] as never);
+      await service.updateApiKeySettings({ enabled: true, maxLifetimeDays: null });
+      await expect(service.getApiKeySettings()).resolves.toEqual({ enabled: true, maxLifetimeDays: null });
+    });
+
+    it('writes both values together, drops the cached copy, and refuses an out-of-range limit', async () => {
+      repo.findMany.mockResolvedValue([] as never);
+      await service.getApiKeySettings();
+      repo.findMany.mockResolvedValue([{ key: 'api_keys_max_lifetime_days', value: '365' }] as never);
+
+      await expect(service.updateApiKeySettings({ enabled: true, maxLifetimeDays: 365 })).resolves.toEqual({ enabled: true, maxLifetimeDays: 365 });
+      expect(repo.upsertMany).toHaveBeenCalledWith([
+        { key: 'api_keys_enabled', value: 'true' },
+        { key: 'api_keys_max_lifetime_days', value: '365' },
+      ]);
+      await expect(service.updateApiKeySettings({ enabled: true, maxLifetimeDays: 0 })).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('keeps the generic setting route away from the API key settings', async () => {
+      await expect(service.update('api_keys_enabled', 'false')).rejects.toBeInstanceOf(BadRequestException);
+      expect(repo.updateByKey).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('metadata score weights', () => {
+    const field = Object.keys(DEFAULT_METADATA_SCORE_WEIGHTS)[0] as keyof MetadataScoreWeights;
+    const stored = (weight: number) => ({ key: 'metadata_score_weights', value: JSON.stringify({ [field]: weight }) }) as never;
+
+    it('reads the stored weights once for a run of books, filling the rest from the defaults', async () => {
+      repo.findByKey.mockResolvedValue(stored(7));
+
+      const first = await service.getMetadataScoreWeights();
+      await service.getMetadataScoreWeights();
+      await service.getMetadataScoreWeights();
+
+      expect(first).toEqual({ ...DEFAULT_METADATA_SCORE_WEIGHTS, [field]: 7 });
+      expect(repo.findByKey).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers a saved change at once, whichever route saved it', async () => {
+      repo.findByKey.mockResolvedValue(stored(1));
+      await service.getMetadataScoreWeights();
+
+      repo.findByKey.mockResolvedValue(stored(2));
+      await service.setMetadataScoreWeights({ ...DEFAULT_METADATA_SCORE_WEIGHTS, [field]: 2 });
+      await expect(service.getMetadataScoreWeights()).resolves.toMatchObject({ [field]: 2 });
+
+      repo.findByKey.mockResolvedValue(stored(3));
+      repo.updateByKey.mockResolvedValue({ key: 'metadata_score_weights', value: '{}' } as never);
+      await service.update('metadata_score_weights', JSON.stringify({ [field]: 3 }));
+      await expect(service.getMetadataScoreWeights()).resolves.toMatchObject({ [field]: 3 });
+    });
+
+    it('hands each caller its own copy', async () => {
+      repo.findByKey.mockResolvedValue(stored(4));
+      const first = await service.getMetadataScoreWeights();
+      first[field] = 99;
+
+      await expect(service.getMetadataScoreWeights()).resolves.toMatchObject({ [field]: 4 });
     });
   });
 
@@ -107,30 +218,18 @@ describe('AppSettingsService', () => {
     });
   });
 
-  describe('author settings', () => {
-    it('getAuthorsAutoEnrichmentWriteMode defaults to missing_only', async () => {
+  describe('Book Dock paused state', () => {
+    it('defaults to false when setting is absent', async () => {
       repo.findByKey.mockResolvedValue(undefined);
-      expect(await service.getAuthorsAutoEnrichmentWriteMode()).toBe('missing_only');
+      expect(await service.isBookDockPaused()).toBe(false);
     });
 
-    it('getAuthorsAutoEnrichmentWriteMode accepts always_refetch', async () => {
-      repo.findByKey.mockResolvedValue({ key: 'authors_auto_enrichment_write_mode', value: 'always_refetch' } as never);
-      expect(await service.getAuthorsAutoEnrichmentWriteMode()).toBe('always_refetch');
-    });
+    it('reads and writes paused state as string booleans', async () => {
+      repo.findByKey.mockResolvedValue({ key: 'book_dock_paused', value: 'true' } as never);
+      expect(await service.isBookDockPaused()).toBe(true);
 
-    it('getAuthorsAutoEnrichmentWriteMode falls back to missing_only for unknown value', async () => {
-      repo.findByKey.mockResolvedValue({ key: 'authors_auto_enrichment_write_mode', value: 'unknown' } as never);
-      expect(await service.getAuthorsAutoEnrichmentWriteMode()).toBe('missing_only');
-    });
-
-    it('isAuthorsProviderAudnexusEnabled defaults to true', async () => {
-      repo.findByKey.mockResolvedValue(undefined);
-      expect(await service.isAuthorsProviderAudnexusEnabled()).toBe(true);
-    });
-
-    it('isAuthorsProviderAudnexusEnabled returns false when stored', async () => {
-      repo.findByKey.mockResolvedValue({ key: 'authors_provider_audnexus_enabled', value: 'false' } as never);
-      expect(await service.isAuthorsProviderAudnexusEnabled()).toBe(false);
+      await service.setBookDockPaused(false);
+      expect(repo.upsert).toHaveBeenCalledWith('book_dock_paused', 'false');
     });
   });
 
@@ -221,6 +320,37 @@ describe('AppSettingsService', () => {
     });
   });
 
+  describe('default library access', () => {
+    it('returns an empty list when no setting is stored', async () => {
+      repo.findByKey.mockResolvedValue(undefined);
+      await expect(service.getDefaultLibraryAccess()).resolves.toEqual({ libraryIds: [] });
+    });
+
+    it('normalizes stored IDs and drops IDs for deleted libraries', async () => {
+      repo.findByKey.mockResolvedValue({ key: 'default_library_access', value: JSON.stringify({ libraryIds: [3, 3, 5, -1, '7'] }) } as never);
+      repo.findExistingLibraryIds.mockResolvedValue([5, 3]);
+
+      await expect(service.getDefaultLibraryAccess()).resolves.toEqual({ libraryIds: [3, 5] });
+      expect(repo.findExistingLibraryIds).toHaveBeenCalledWith([3, 5]);
+    });
+
+    it('stores validated default library IDs', async () => {
+      repo.findExistingLibraryIds.mockResolvedValue([2, 4]);
+
+      const result = await service.setDefaultLibraryAccess({ libraryIds: [2, 4] });
+
+      expect(result).toEqual({ libraryIds: [2, 4] });
+      expect(repo.upsert).toHaveBeenCalledWith('default_library_access', JSON.stringify({ libraryIds: [2, 4] }));
+    });
+
+    it('rejects unknown default library IDs', async () => {
+      repo.findExistingLibraryIds.mockResolvedValue([2]);
+
+      await expect(service.setDefaultLibraryAccess({ libraryIds: [2, 9] })).rejects.toThrow(BadRequestException);
+      expect(repo.upsert).not.toHaveBeenCalled();
+    });
+  });
+
   describe('testOidcConnection', () => {
     const discoveryDoc = {
       issuer: 'https://kc.example.com/realms/main',
@@ -296,7 +426,11 @@ describe('AppSettingsService', () => {
     });
 
     it('passes allowLocal: false when nodeEnv is production', async () => {
-      const prodService = new AppSettingsService(repo, makeConfig('production'));
+      const prodService = new AppSettingsService(repo, makeConfig('production'), {
+        appDataPath: '/data',
+        bookDockPath: '/data/book-dock',
+        libraryBrowseRoot: '/',
+      });
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(discoveryDoc) }));
       await prodService.testOidcConnection('https://kc.example.com/realms/main');
       expect(vi.mocked(ensureSafeUrl)).toHaveBeenCalledWith('https://kc.example.com/realms/main', { allowLocal: false, allowPrivate: false });
@@ -304,7 +438,11 @@ describe('AppSettingsService', () => {
     });
 
     it('passes allowLocal: true when production override is enabled', async () => {
-      const prodService = new AppSettingsService(repo, makeConfig('production', true));
+      const prodService = new AppSettingsService(repo, makeConfig('production', true), {
+        appDataPath: '/data',
+        bookDockPath: '/data/book-dock',
+        libraryBrowseRoot: '/',
+      });
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(discoveryDoc) }));
       await prodService.testOidcConnection('https://kc.example.com/realms/main');
       expect(vi.mocked(ensureSafeUrl)).toHaveBeenCalledWith('https://kc.example.com/realms/main', { allowLocal: true, allowPrivate: true });
@@ -365,6 +503,104 @@ describe('AppSettingsService', () => {
 
       const result = await service.getAutoFinalizeSettings();
       expect(result.metadataMode).toBe('embedded_only');
+    });
+  });
+
+  describe('Book Dock settings', () => {
+    it('returns the protected configuration with safe defaults', async () => {
+      repo.findMany.mockResolvedValue([
+        { key: 'book_dock_auto_fetch_metadata', value: 'invalid' },
+        { key: 'book_dock_auto_finalize_enabled', value: 'invalid' },
+        { key: 'book_dock_auto_finalize_threshold', value: '101' },
+        { key: 'book_dock_auto_finalize_library_id', value: '-1' },
+        { key: 'book_dock_auto_finalize_folder_id', value: 'abc' },
+        { key: 'book_dock_auto_finalize_metadata_mode', value: 'invalid' },
+      ] as never);
+
+      await expect(service.getBookDockSettings()).resolves.toEqual({
+        bookDockPath: '/data/book-dock',
+        autoFetchMetadata: true,
+        autoFinalizeEnabled: false,
+        autoFinalizeThreshold: 85,
+        autoFinalizeLibraryId: null,
+        autoFinalizeFolderId: null,
+        autoFinalizeMetadataMode: 'safe_merge',
+        unsortedAutoJoin: false,
+        unsortedKeepOriginal: false,
+      });
+    });
+
+    it('parses stored configuration values', async () => {
+      repo.findMany.mockResolvedValue([
+        { key: 'book_dock_auto_fetch_metadata', value: 'false' },
+        { key: 'book_dock_auto_finalize_enabled', value: 'true' },
+        { key: 'book_dock_auto_finalize_threshold', value: '95' },
+        { key: 'book_dock_auto_finalize_library_id', value: '7' },
+        { key: 'book_dock_auto_finalize_folder_id', value: '11' },
+        { key: 'book_dock_auto_finalize_metadata_mode', value: 'embedded_only' },
+        { key: 'book_dock_unsorted_auto_join', value: 'true' },
+        { key: 'book_dock_unsorted_keep_original', value: 'true' },
+      ] as never);
+
+      await expect(service.getBookDockSettings()).resolves.toMatchObject({
+        autoFetchMetadata: false,
+        autoFinalizeEnabled: true,
+        autoFinalizeThreshold: 95,
+        autoFinalizeLibraryId: 7,
+        autoFinalizeFolderId: 11,
+        autoFinalizeMetadataMode: 'embedded_only',
+        unsortedAutoJoin: true,
+        unsortedKeepOriginal: true,
+      });
+    });
+
+    it('updates the complete configuration together and returns the refreshed settings', async () => {
+      repo.findMany.mockResolvedValue([]);
+      const request = {
+        autoFetchMetadata: false,
+        autoFinalizeEnabled: true,
+        autoFinalizeThreshold: 90,
+        autoFinalizeLibraryId: 4,
+        autoFinalizeFolderId: null,
+        autoFinalizeMetadataMode: 'fetched_only' as const,
+      };
+
+      await service.updateBookDockSettings(request);
+
+      expect(repo.upsertMany).toHaveBeenCalledWith([
+        { key: 'book_dock_auto_fetch_metadata', value: 'false' },
+        { key: 'book_dock_auto_finalize_enabled', value: 'true' },
+        { key: 'book_dock_auto_finalize_threshold', value: '90' },
+        { key: 'book_dock_auto_finalize_library_id', value: '4' },
+        { key: 'book_dock_auto_finalize_folder_id', value: '' },
+        { key: 'book_dock_auto_finalize_metadata_mode', value: 'fetched_only' },
+      ]);
+      expect(repo.findMany).toHaveBeenCalledAfter(repo.upsertMany);
+    });
+
+    it("writes Unsorted's toggles only when the request carries them", async () => {
+      repo.findMany.mockResolvedValue([]);
+      const base = {
+        autoFetchMetadata: true,
+        autoFinalizeEnabled: false,
+        autoFinalizeThreshold: 85,
+        autoFinalizeLibraryId: null,
+        autoFinalizeFolderId: null,
+        autoFinalizeMetadataMode: 'safe_merge' as const,
+      };
+
+      await service.updateBookDockSettings({ ...base, unsortedAutoJoin: true, unsortedKeepOriginal: false });
+      expect(repo.upsertMany).toHaveBeenLastCalledWith(
+        expect.arrayContaining([
+          { key: 'book_dock_unsorted_auto_join', value: 'true' },
+          { key: 'book_dock_unsorted_keep_original', value: 'false' },
+        ]),
+      );
+
+      await service.updateBookDockSettings(base);
+      const keys = (repo.upsertMany.mock.lastCall?.[0] as Array<{ key: string }>).map((entry) => entry.key);
+      expect(keys).not.toContain('book_dock_unsorted_auto_join');
+      expect(keys).not.toContain('book_dock_unsorted_keep_original');
     });
   });
 
@@ -434,6 +670,21 @@ describe('AppSettingsService', () => {
       expect(await service.isCrossPlatformPathSanitizationEnabled()).toBe(false);
     });
 
+    it('caches cross-platform path sanitization reads and invalidates after updates', async () => {
+      repo.findByKey
+        .mockResolvedValueOnce({ key: 'cross_platform_path_sanitization_enabled', value: 'true' } as never)
+        .mockResolvedValueOnce({ key: 'cross_platform_path_sanitization_enabled', value: 'false' } as never);
+
+      await expect(service.isCrossPlatformPathSanitizationEnabled()).resolves.toBe(true);
+      await expect(service.isCrossPlatformPathSanitizationEnabled()).resolves.toBe(true);
+      expect(repo.findByKey).toHaveBeenCalledTimes(1);
+
+      await service.setCrossPlatformPathSanitizationEnabled(false);
+
+      await expect(service.isCrossPlatformPathSanitizationEnabled()).resolves.toBe(false);
+      expect(repo.findByKey).toHaveBeenCalledTimes(2);
+    });
+
     it('upserts false when setCrossPlatformPathSanitizationEnabled is called with false', async () => {
       await service.setCrossPlatformPathSanitizationEnabled(false);
       expect(repo.upsert).toHaveBeenCalledWith('cross_platform_path_sanitization_enabled', 'false');
@@ -485,6 +736,60 @@ describe('AppSettingsService', () => {
     it('returns true when value is "true"', async () => {
       repo.findByKey.mockResolvedValue({ key: 'update_check_enabled', value: 'true' } as never);
       expect(await service.isUpdateCheckEnabled()).toBe(true);
+    });
+  });
+
+  describe('getMaxUploadSizeMb', () => {
+    it('returns 4096 by default when setting is absent', async () => {
+      repo.findByKey.mockResolvedValue(undefined);
+      expect(await service.getMaxUploadSizeMb()).toBe(4096);
+    });
+
+    it('returns parsed integer value when valid', async () => {
+      repo.findByKey.mockResolvedValue({ key: 'max_upload_size_mb', value: '1024' } as never);
+      expect(await service.getMaxUploadSizeMb()).toBe(1024);
+    });
+
+    it('preserves an existing 500 MB limit', async () => {
+      repo.findByKey.mockResolvedValue({ key: 'max_upload_size_mb', value: '500' } as never);
+      expect(await service.getMaxUploadSizeMb()).toBe(500);
+    });
+
+    it('returns 4096 when value is invalid or <= 0', async () => {
+      repo.findByKey.mockResolvedValue({ key: 'max_upload_size_mb', value: '-50' } as never);
+      expect(await service.getMaxUploadSizeMb()).toBe(4096);
+    });
+  });
+
+  describe('update max_upload_size_mb validation', () => {
+    it('allows valid positive integer', async () => {
+      const setting = { key: 'max_upload_size_mb', value: '1000' };
+      repo.updateByKey.mockResolvedValue(setting as never);
+      const result = await service.update('max_upload_size_mb', '1000');
+      expect(result).toEqual(setting);
+      expect(repo.updateByKey).toHaveBeenCalledWith('max_upload_size_mb', '1000');
+    });
+
+    it('throws BadRequestException for invalid integer', async () => {
+      await expect(service.update('max_upload_size_mb', 'invalid')).rejects.toThrow(BadRequestException);
+      await expect(service.update('max_upload_size_mb', '-10')).rejects.toThrow(BadRequestException);
+      await expect(service.update('max_upload_size_mb', '0')).rejects.toThrow(BadRequestException);
+      expect(repo.updateByKey).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('update audit_retention_days validation', () => {
+    it('stores a whole number of days', async () => {
+      repo.updateByKey.mockResolvedValue({ key: 'audit_retention_days', value: '365' } as never);
+      await service.update('audit_retention_days', ' 365 ');
+      expect(repo.updateByKey).toHaveBeenCalledWith('audit_retention_days', '365');
+    });
+
+    it('rejects anything that is not between 1 and 3650 days', async () => {
+      for (const value of ['0', '-1', '3651', '12.5', '90 days', 'forever']) {
+        await expect(service.update('audit_retention_days', value)).rejects.toThrow(BadRequestException);
+      }
+      expect(repo.updateByKey).not.toHaveBeenCalled();
     });
   });
 });

@@ -1,15 +1,42 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNotNull, isNull, like, lt, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
+import { preserveOutgoingChapters } from '../../../db/preserve-audiobook-revision';
 import { DB } from '../../../db';
+import { refreshPrimaryAuthorSortNamesForAuthors, refreshPrimaryAuthorSortNamesForBooks } from '../../../db/book-author-sort-key';
+import { touchesPublishedDate, withIssueDetails } from '../../../common/utils/published-date-precision.utils';
 import * as schema from '../../../db/schema';
 import { SeriesIdentityService } from '../../../common/services/series-identity.service';
-import { uniqueNumbers } from './executor-utils';
+import { SeriesMembershipService } from '../../../common/services/series-membership.service';
+import {
+  aggregateReadingSessionDailyStats,
+  getDayRangeForDateKeys,
+  getReadingSessionDayKeys,
+  type ReadingDailyStatsSegment,
+} from '../../../common/utils/reading-daily-stats.utils';
+import { resolveTimeZone } from '../../../common/utils/timezone.utils';
+import { type TargetBookFile, uniqueNumbers } from './executor-utils';
 
 type Db = NodePgDatabase<typeof schema>;
 
 const BATCH_CHUNK_SIZE = 500;
+
+type UserBookStatusMergeItem = Omit<typeof schema.userBookStatus.$inferInsert, 'updatedAt'> & {
+  sourceUpdatedAt: Date | null;
+};
+
+function userBookStatusMergeValues(item: UserBookStatusMergeItem, updatedAt: Date): typeof schema.userBookStatus.$inferInsert {
+  return {
+    userId: item.userId,
+    bookId: item.bookId,
+    status: item.status,
+    source: item.source,
+    startedAt: item.startedAt,
+    finishedAt: item.finishedAt,
+    updatedAt,
+  };
+}
 
 function omitKeys<T extends Record<string, unknown>>(obj: T, ...keys: string[]): Partial<T> {
   const keySet = new Set(keys);
@@ -48,12 +75,18 @@ const BOOK_METADATA_COLUMN_BY_PROPERTY = {
   goodreadsId: 'goodreads_id',
   amazonId: 'amazon_id',
   hardcoverId: 'hardcover_id',
+  koboId: 'kobo_id',
   audibleId: 'audible_id',
   comicvineId: 'comicvine_id',
   openLibraryId: 'open_library_id',
   itunesId: 'itunes_id',
   durationSeconds: 'duration_seconds',
   abridged: 'abridged',
+  chapters: 'chapters',
+  chaptersSource: 'chapters_source',
+  chaptersUpdatedAt: 'chapters_updated_at',
+  chaptersUpdatedBy: 'chapters_updated_by',
+  manifestLegacyRecorded: 'manifest_legacy_recorded',
 } as const;
 
 function bookMetadataConflictSet(item: Record<string, unknown>): Record<string, unknown> {
@@ -63,35 +96,62 @@ function bookMetadataConflictSet(item: Record<string, unknown>): Record<string, 
       set[property] = sql.raw(`excluded.${column}`);
     }
   }
+  if (set.publishedDate !== undefined) {
+    // An imported date says nothing about its precision, so one that replaces another drops the old one's.
+    const unchanged = sql.raw('book_metadata.published_date IS NOT DISTINCT FROM excluded.published_date');
+    set.publishedDatePrecision = sql`CASE WHEN ${unchanged} THEN book_metadata.published_date_precision END`;
+    set.issueEndDate = sql`CASE WHEN ${unchanged} THEN book_metadata.issue_end_date END`;
+  }
   set.updatedAt = sql`now()`;
   return set;
 }
 
 @Injectable()
 export class MigrationImportRepository {
+  private inTransaction = false;
   constructor(
     @Inject(DB) private readonly db: Db,
     @Optional() private readonly seriesIdentity?: SeriesIdentityService,
+    @Optional() private readonly seriesMemberships?: SeriesMembershipService,
   ) {}
 
   async withTransaction<T>(handler: (repo: MigrationImportRepository) => Promise<T>): Promise<T> {
-    return this.db.transaction(async (tx) => handler(new MigrationImportRepository(tx as unknown as Db, this.seriesIdentity)));
+    return this.db.transaction(async (tx) => {
+      const repo = new MigrationImportRepository(tx as unknown as Db, this.seriesIdentity, this.seriesMemberships);
+      repo.inTransaction = true;
+      return handler(repo);
+    });
   }
 
   // --- Metadata ---
 
   async upsertBookMetadata(bookId: number, values: Partial<typeof schema.bookMetadata.$inferInsert>): Promise<void> {
-    const patch = (await this.seriesIdentity?.resolveMetadataPatch(values, this.db)) ?? values;
+    if (!this.inTransaction && Object.prototype.hasOwnProperty.call(values, 'chapters'))
+      return this.withTransaction((repo) => repo.upsertBookMetadata(bookId, values));
+    const shouldSyncSeries =
+      Object.prototype.hasOwnProperty.call(values, 'seriesName') || Object.prototype.hasOwnProperty.call(values, 'seriesIndex');
+    const patch = await preserveOutgoingChapters(
+      this.db,
+      bookId,
+      (await this.seriesIdentity?.resolveMetadataPatch(values, this.db, { bookIds: [bookId] })) ?? values,
+      true,
+    );
     await this.db
       .insert(schema.bookMetadata)
       .values({ bookId, ...patch })
-      .onConflictDoUpdate({ target: schema.bookMetadata.bookId, set: patch });
+      .onConflictDoUpdate({ target: schema.bookMetadata.bookId, set: withIssueDetails(patch) });
+    if (shouldSyncSeries) {
+      await this.seriesMemberships?.syncPrimaryFromMetadata(bookId, this.db);
+    } else if (touchesPublishedDate(values)) {
+      await this.seriesMemberships?.syncOrderDates([bookId], this.db);
+    }
   }
 
   // --- Authors ---
 
   async deleteBookAuthors(bookId: number): Promise<void> {
     await this.db.delete(schema.bookAuthors).where(eq(schema.bookAuthors.bookId, bookId));
+    await refreshPrimaryAuthorSortNamesForBooks(this.db, [bookId]);
   }
 
   async upsertAuthor(values: typeof schema.authors.$inferInsert): Promise<{ id: number } | null> {
@@ -100,11 +160,13 @@ export class MigrationImportRepository {
       .values(values)
       .onConflictDoUpdate({ target: schema.authors.name, set: values })
       .returning({ id: schema.authors.id });
+    if (row) await refreshPrimaryAuthorSortNamesForAuthors(this.db, [row.id]);
     return row ?? null;
   }
 
   async insertBookAuthor(bookId: number, authorId: number, displayOrder: number): Promise<void> {
     await this.db.insert(schema.bookAuthors).values({ bookId, authorId, displayOrder }).onConflictDoNothing();
+    await refreshPrimaryAuthorSortNamesForBooks(this.db, [bookId]);
   }
 
   // --- Narrators ---
@@ -170,20 +232,11 @@ export class MigrationImportRepository {
     const now = new Date();
     await this.db
       .insert(schema.bookMetadata)
-      .values({ bookId, coverSource: 'custom', updatedAt: now })
-      .onConflictDoUpdate({ target: schema.bookMetadata.bookId, set: { coverSource: 'custom', updatedAt: now } });
+      .values({ bookId, coverSource: 'custom', coverUpdatedAt: now, updatedAt: now })
+      .onConflictDoUpdate({ target: schema.bookMetadata.bookId, set: { coverSource: 'custom', coverUpdatedAt: now, updatedAt: now } });
   }
 
   // --- User book statuses ---
-
-  async clearUserBookStatuses(userIds: number[], bookIds: number[]): Promise<void> {
-    const targetUserIds = uniqueNumbers(userIds);
-    const targetBookIds = uniqueNumbers(bookIds);
-    if (targetUserIds.length === 0 || targetBookIds.length === 0) return;
-    await this.db
-      .delete(schema.userBookStatus)
-      .where(and(inArray(schema.userBookStatus.userId, targetUserIds), inArray(schema.userBookStatus.bookId, targetBookIds)));
-  }
 
   async upsertUserBookStatus(values: typeof schema.userBookStatus.$inferInsert): Promise<void> {
     await this.db
@@ -195,15 +248,36 @@ export class MigrationImportRepository {
       });
   }
 
+  /** Clears the stars. A row holding CAWPILE scores keeps them, and its `updatedAt`, with no stars. */
+  async clearUserBookRatings(userIds: number[], bookIds: number[]): Promise<void> {
+    const targetUserIds = uniqueNumbers(userIds);
+    const targetBookIds = uniqueNumbers(bookIds);
+    if (targetUserIds.length === 0 || targetBookIds.length === 0) return;
+    for (const userBatch of chunk(targetUserIds, BATCH_CHUNK_SIZE)) {
+      for (const bookBatch of chunk(targetBookIds, BATCH_CHUNK_SIZE)) {
+        const pairs = and(inArray(schema.userBookRatings.userId, userBatch), inArray(schema.userBookRatings.bookId, bookBatch));
+        await this.db.delete(schema.userBookRatings).where(and(pairs, isNull(schema.userBookRatings.cawpileVariant)));
+        await this.db
+          .update(schema.userBookRatings)
+          .set({ rating: null, ratingExact: null, updatedAt: schema.userBookRatings.updatedAt })
+          .where(and(pairs, isNotNull(schema.userBookRatings.cawpileVariant)));
+      }
+    }
+  }
+
   // --- Reading progress ---
 
   async clearReadingProgress(userIds: number[], fileIds: number[]): Promise<void> {
     const targetUserIds = uniqueNumbers(userIds);
     const targetFileIds = uniqueNumbers(fileIds);
     if (targetUserIds.length === 0 || targetFileIds.length === 0) return;
-    await this.db
-      .delete(schema.readingProgress)
-      .where(and(inArray(schema.readingProgress.userId, targetUserIds), inArray(schema.readingProgress.bookFileId, targetFileIds)));
+    for (const userBatch of chunk(targetUserIds, BATCH_CHUNK_SIZE)) {
+      for (const fileBatch of chunk(targetFileIds, BATCH_CHUNK_SIZE)) {
+        await this.db
+          .delete(schema.readingProgress)
+          .where(and(inArray(schema.readingProgress.userId, userBatch), inArray(schema.readingProgress.bookFileId, fileBatch)));
+      }
+    }
   }
 
   async upsertReadingProgress(values: typeof schema.readingProgress.$inferInsert): Promise<void> {
@@ -222,9 +296,13 @@ export class MigrationImportRepository {
     const targetUserIds = uniqueNumbers(userIds);
     const targetBookIds = uniqueNumbers(bookIds);
     if (targetUserIds.length === 0 || targetBookIds.length === 0) return;
-    await this.db
-      .delete(schema.audiobookProgress)
-      .where(and(inArray(schema.audiobookProgress.userId, targetUserIds), inArray(schema.audiobookProgress.bookId, targetBookIds)));
+    for (const userBatch of chunk(targetUserIds, BATCH_CHUNK_SIZE)) {
+      for (const bookBatch of chunk(targetBookIds, BATCH_CHUNK_SIZE)) {
+        await this.db
+          .delete(schema.audiobookProgress)
+          .where(and(inArray(schema.audiobookProgress.userId, userBatch), inArray(schema.audiobookProgress.bookId, bookBatch)));
+      }
+    }
   }
 
   async upsertAudiobookProgress(values: typeof schema.audiobookProgress.$inferInsert): Promise<void> {
@@ -243,9 +321,11 @@ export class MigrationImportRepository {
     const targetUserIds = uniqueNumbers(userIds);
     const targetBookIds = uniqueNumbers(bookIds);
     if (targetUserIds.length === 0 || targetBookIds.length === 0) return;
-    await this.db
-      .delete(schema.bookmarks)
-      .where(and(inArray(schema.bookmarks.userId, targetUserIds), inArray(schema.bookmarks.bookId, targetBookIds)));
+    for (const userBatch of chunk(targetUserIds, BATCH_CHUNK_SIZE)) {
+      for (const bookBatch of chunk(targetBookIds, BATCH_CHUNK_SIZE)) {
+        await this.db.delete(schema.bookmarks).where(and(inArray(schema.bookmarks.userId, userBatch), inArray(schema.bookmarks.bookId, bookBatch)));
+      }
+    }
   }
 
   async insertBookmark(values: typeof schema.bookmarks.$inferInsert): Promise<void> {
@@ -258,20 +338,37 @@ export class MigrationImportRepository {
     const targetUserIds = uniqueNumbers(userIds);
     const targetBookIds = uniqueNumbers(bookIds);
     if (targetUserIds.length === 0 || targetBookIds.length === 0) return;
-    await this.db
-      .delete(schema.annotations)
-      .where(and(inArray(schema.annotations.userId, targetUserIds), inArray(schema.annotations.bookId, targetBookIds)));
+    // Only web-origin rows are replaced by an import; device-synced annotations stay.
+    for (const userBatch of chunk(targetUserIds, BATCH_CHUNK_SIZE)) {
+      for (const bookBatch of chunk(targetBookIds, BATCH_CHUNK_SIZE)) {
+        await this.db
+          .delete(schema.annotations)
+          .where(
+            and(inArray(schema.annotations.userId, userBatch), inArray(schema.annotations.bookId, bookBatch), eq(schema.annotations.origin, 'web')),
+          );
+      }
+    }
   }
 
-  async insertAnnotation(values: typeof schema.annotations.$inferInsert): Promise<void> {
-    await this.db.insert(schema.annotations).values(values);
+  async insertAnnotation(values: typeof schema.annotations.$inferInsert & { cfi: string }): Promise<void> {
+    const { cfi, ...annotation } = values;
+    const [row] = await this.db
+      .insert(schema.annotations)
+      .values(annotation)
+      .returning({ id: schema.annotations.id, userId: schema.annotations.userId });
+    await this.db.insert(schema.annotationPositions).values({ annotationId: row.id, userId: row.userId, format: 'cfi', pos0: cfi, status: 'exact' });
   }
 
   // --- Collections ---
 
   async fetchExistingCollections(userIds: number[]): Promise<Array<typeof schema.collections.$inferSelect>> {
-    if (userIds.length === 0) return [];
-    return this.db.select().from(schema.collections).where(inArray(schema.collections.userId, userIds));
+    const targetUserIds = uniqueNumbers(userIds);
+    if (targetUserIds.length === 0) return [];
+    const collections: Array<typeof schema.collections.$inferSelect> = [];
+    for (const userBatch of chunk(targetUserIds, BATCH_CHUNK_SIZE)) {
+      collections.push(...(await this.db.select().from(schema.collections).where(inArray(schema.collections.userId, userBatch))));
+    }
+    return collections;
   }
 
   async insertCollection(values: typeof schema.collections.$inferInsert): Promise<{ id: number }> {
@@ -296,14 +393,31 @@ export class MigrationImportRepository {
 
   async batchUpsertBookMetadata(items: Array<{ bookId: number } & Partial<typeof schema.bookMetadata.$inferInsert>>): Promise<void> {
     if (items.length === 0) return;
+    if (!this.inTransaction && items.some((item) => Object.prototype.hasOwnProperty.call(item, 'chapters')))
+      return this.withTransaction((repo) => repo.batchUpsertBookMetadata(items));
     for (const batch of chunk(items, BATCH_CHUNK_SIZE)) {
       for (const item of batch) {
-        const patch = (await this.seriesIdentity?.resolveMetadataPatch(item, this.db)) ?? item;
+        const shouldSyncSeries =
+          Object.prototype.hasOwnProperty.call(item, 'seriesName') || Object.prototype.hasOwnProperty.call(item, 'seriesIndex');
+        const patch = {
+          ...(await preserveOutgoingChapters(
+            this.db,
+            item.bookId,
+            (await this.seriesIdentity?.resolveMetadataPatch(item, this.db, { bookIds: [item.bookId] })) ?? item,
+            true,
+          )),
+          bookId: item.bookId,
+        };
         const set = bookMetadataConflictSet(patch);
         await this.db.insert(schema.bookMetadata).values(patch).onConflictDoUpdate({
           target: schema.bookMetadata.bookId,
           set,
         });
+        if (shouldSyncSeries) {
+          await this.seriesMemberships?.syncPrimaryFromMetadata(item.bookId, this.db);
+        } else if (touchesPublishedDate(item)) {
+          await this.seriesMemberships?.syncOrderDates([item.bookId], this.db);
+        }
       }
     }
   }
@@ -312,6 +426,7 @@ export class MigrationImportRepository {
     if (bookIds.length === 0) return;
     for (const batch of chunk(bookIds, BATCH_CHUNK_SIZE)) {
       await this.db.delete(schema.bookAuthors).where(inArray(schema.bookAuthors.bookId, batch));
+      await refreshPrimaryAuthorSortNamesForBooks(this.db, batch);
     }
   }
 
@@ -325,6 +440,10 @@ export class MigrationImportRepository {
         .onConflictDoUpdate({ target: schema.authors.name, set: { sortName: sql`excluded.sort_name` } })
         .returning({ id: schema.authors.id, name: schema.authors.name });
       for (const row of rows) nameToId.set(row.name, row.id);
+      await refreshPrimaryAuthorSortNamesForAuthors(
+        this.db,
+        rows.map((row) => row.id),
+      );
     }
     return nameToId;
   }
@@ -333,6 +452,10 @@ export class MigrationImportRepository {
     if (items.length === 0) return;
     for (const batch of chunk(items, BATCH_CHUNK_SIZE)) {
       await this.db.insert(schema.bookAuthors).values(batch).onConflictDoNothing();
+      await refreshPrimaryAuthorSortNamesForBooks(
+        this.db,
+        batch.map((item) => item.bookId),
+      );
     }
   }
 
@@ -422,12 +545,16 @@ export class MigrationImportRepository {
     }
   }
 
-  async batchUpsertUserBookStatuses(items: Array<typeof schema.userBookStatus.$inferInsert>): Promise<void> {
+  async batchMergeUserBookStatuses(items: UserBookStatusMergeItem[]): Promise<void> {
     if (items.length === 0) return;
-    for (const batch of chunk(items, BATCH_CHUNK_SIZE)) {
+
+    const timestamped = items.filter((item): item is UserBookStatusMergeItem & { sourceUpdatedAt: Date } => item.sourceUpdatedAt !== null);
+    const untimestamped = items.filter((item) => item.sourceUpdatedAt === null);
+
+    for (const batch of chunk(timestamped, BATCH_CHUNK_SIZE)) {
       await this.db
         .insert(schema.userBookStatus)
-        .values(batch)
+        .values(batch.map((item) => userBookStatusMergeValues(item, item.sourceUpdatedAt)))
         .onConflictDoUpdate({
           target: [schema.userBookStatus.userId, schema.userBookStatus.bookId],
           set: {
@@ -435,6 +562,32 @@ export class MigrationImportRepository {
             source: sql`excluded.source`,
             startedAt: sql`excluded.started_at`,
             finishedAt: sql`excluded.finished_at`,
+            updatedAt: sql`excluded.updated_at`,
+          },
+          setWhere: sql`excluded.updated_at > ${schema.userBookStatus.updatedAt}`,
+        });
+    }
+
+    for (const batch of chunk(untimestamped, BATCH_CHUNK_SIZE)) {
+      const insertedAt = new Date();
+      await this.db
+        .insert(schema.userBookStatus)
+        .values(batch.map((item) => userBookStatusMergeValues(item, insertedAt)))
+        .onConflictDoNothing();
+    }
+  }
+
+  async batchUpsertUserBookRatings(items: Array<typeof schema.userBookRatings.$inferInsert>): Promise<void> {
+    if (items.length === 0) return;
+    for (const batch of chunk(items, BATCH_CHUNK_SIZE)) {
+      await this.db
+        .insert(schema.userBookRatings)
+        .values(batch)
+        .onConflictDoUpdate({
+          target: [schema.userBookRatings.userId, schema.userBookRatings.bookId],
+          set: {
+            rating: sql`excluded.rating`,
+            ratingExact: sql`excluded.rating_exact`,
             updatedAt: sql`excluded.updated_at`,
           },
         });
@@ -455,6 +608,7 @@ export class MigrationImportRepository {
             pageNumber: sql`excluded.page_number`,
             positionSeconds: sql`excluded.position_seconds`,
             updatedAt: sql`excluded.updated_at`,
+            lastReadAt: sql`excluded.last_read_at`,
           },
         });
     }
@@ -478,6 +632,130 @@ export class MigrationImportRepository {
     }
   }
 
+  async syncImportedReadingSessions(params: {
+    items: Array<typeof schema.readingSessions.$inferInsert>;
+    userIds: number[];
+    bookIds: number[];
+    sessionIdPrefix: string;
+  }): Promise<void> {
+    const targetUserIds = uniqueNumbers(params.userIds);
+    const targetBookIds = uniqueNumbers(params.bookIds);
+    if (targetUserIds.length === 0 || targetBookIds.length === 0) return;
+
+    const existing: Array<{
+      id: number;
+      userId: number;
+      bookId: number;
+      sessionId: string;
+      startedAt: Date;
+      endedAt: Date;
+      durationSeconds: number;
+      progressDelta: number | null;
+      libraryId: number;
+    }> = [];
+    for (const userBatch of chunk(targetUserIds, BATCH_CHUNK_SIZE)) {
+      existing.push(
+        ...(await this.db
+          .select({
+            id: schema.readingSessions.id,
+            userId: schema.readingSessions.userId,
+            bookId: schema.readingSessions.bookId,
+            sessionId: schema.readingSessions.sessionId,
+            startedAt: schema.readingSessions.startedAt,
+            endedAt: schema.readingSessions.endedAt,
+            durationSeconds: schema.readingSessions.durationSeconds,
+            progressDelta: schema.readingSessions.progressDelta,
+            libraryId: schema.books.libraryId,
+          })
+          .from(schema.readingSessions)
+          .innerJoin(schema.books, eq(schema.books.id, schema.readingSessions.bookId))
+          .where(and(inArray(schema.readingSessions.userId, userBatch), like(schema.readingSessions.sessionId, `${params.sessionIdPrefix}%`)))),
+      );
+    }
+
+    const desiredKeys = new Set(params.items.map((item) => `${item.userId}:${item.sessionId}`));
+    const targetBookIdSet = new Set(targetBookIds);
+    const relevantExisting = existing.filter((row) => targetBookIdSet.has(row.bookId) || desiredKeys.has(`${row.userId}:${row.sessionId}`));
+    const stale = relevantExisting.filter((row) => targetBookIdSet.has(row.bookId) && !desiredKeys.has(`${row.userId}:${row.sessionId}`));
+    const timeZonesByUserId = await this.fetchTimeZonesByUserIds(targetUserIds);
+    const affectedDaysByUserLibrary = new Map<string, { userId: number; libraryId: number; timeZone: string; days: Set<string> }>();
+
+    const addAffectedDays = (entry: {
+      userId: number;
+      libraryId: number;
+      startedAt: Date;
+      endedAt: Date;
+      durationSeconds: number;
+      progressDelta: number | null;
+    }) => {
+      const timeZone = timeZonesByUserId.get(entry.userId) ?? 'UTC';
+      const key = `${entry.userId}:${entry.libraryId}`;
+      const group = affectedDaysByUserLibrary.get(key) ?? { userId: entry.userId, libraryId: entry.libraryId, timeZone, days: new Set<string>() };
+      for (const day of getReadingSessionDayKeys(entry, timeZone)) {
+        group.days.add(day);
+      }
+      affectedDaysByUserLibrary.set(key, group);
+    };
+
+    for (const row of relevantExisting) {
+      addAffectedDays({
+        userId: row.userId,
+        libraryId: row.libraryId,
+        startedAt: row.startedAt,
+        endedAt: row.endedAt,
+        durationSeconds: row.durationSeconds,
+        progressDelta: row.progressDelta ?? null,
+      });
+    }
+
+    if (stale.length > 0) {
+      for (const batch of chunk(
+        stale.map((row) => row.id),
+        BATCH_CHUNK_SIZE,
+      )) {
+        await this.db.delete(schema.readingSessions).where(inArray(schema.readingSessions.id, batch));
+      }
+    }
+
+    const libraryIdsByBookId = await this.fetchLibraryIdsByBookIds(params.items.map((item) => item.bookId));
+
+    for (const item of params.items) {
+      const libraryId = libraryIdsByBookId.get(item.bookId);
+      if (!libraryId) continue;
+      addAffectedDays({
+        userId: item.userId,
+        libraryId,
+        startedAt: item.startedAt,
+        endedAt: item.endedAt,
+        durationSeconds: item.durationSeconds,
+        progressDelta: item.progressDelta ?? null,
+      });
+    }
+
+    for (const batch of chunk(params.items, BATCH_CHUNK_SIZE)) {
+      await this.db
+        .insert(schema.readingSessions)
+        .values(batch)
+        .onConflictDoUpdate({
+          target: [schema.readingSessions.userId, schema.readingSessions.sessionId],
+          set: {
+            bookFileId: sql`excluded.book_file_id`,
+            bookId: sql`excluded.book_id`,
+            source: sql`excluded.source`,
+            startedAt: sql`excluded.started_at`,
+            endedAt: sql`excluded.ended_at`,
+            durationSeconds: sql`excluded.duration_seconds`,
+            progressDelta: sql`excluded.progress_delta`,
+            endProgress: sql`excluded.end_progress`,
+          },
+        });
+    }
+
+    for (const group of affectedDaysByUserLibrary.values()) {
+      await this.recomputeReadingDailyStats(group.userId, group.libraryId, [...group.days], group.timeZone);
+    }
+  }
+
   async batchInsertBookmarks(items: Array<typeof schema.bookmarks.$inferInsert>): Promise<void> {
     if (items.length === 0) return;
     for (const batch of chunk(items, BATCH_CHUNK_SIZE)) {
@@ -485,10 +763,28 @@ export class MigrationImportRepository {
     }
   }
 
-  async batchInsertAnnotations(items: Array<typeof schema.annotations.$inferInsert>): Promise<void> {
+  async batchInsertAnnotations(items: Array<typeof schema.annotations.$inferInsert & { cfi: string }>): Promise<void> {
     if (items.length === 0) return;
     for (const batch of chunk(items, BATCH_CHUNK_SIZE)) {
-      await this.db.insert(schema.annotations).values(batch);
+      const rows = await this.db
+        .insert(schema.annotations)
+        .values(
+          batch.map((item) => {
+            const annotation: typeof schema.annotations.$inferInsert & { cfi?: string } = { ...item };
+            delete annotation.cfi;
+            return annotation;
+          }),
+        )
+        .returning({ id: schema.annotations.id, userId: schema.annotations.userId });
+      await this.db.insert(schema.annotationPositions).values(
+        rows.map((row, index) => ({
+          annotationId: row.id,
+          userId: row.userId,
+          format: 'cfi' as const,
+          pos0: batch[index].cfi,
+          status: 'exact' as const,
+        })),
+      );
     }
   }
 
@@ -512,45 +808,64 @@ export class MigrationImportRepository {
 
     const { isAudioFormat } = await import('@bookorbit/types');
 
-    const rows = await this.db
-      .select({
-        bookId: schema.books.id,
-        primaryFileId: schema.books.primaryFileId,
-        primaryFileFormat: schema.bookFiles.format,
-      })
-      .from(schema.books)
-      .leftJoin(schema.bookFiles, eq(schema.bookFiles.id, schema.books.primaryFileId))
-      .where(inArray(schema.books.id, bookIds));
+    for (const batch of chunk(uniqueNumbers(bookIds), BATCH_CHUNK_SIZE)) {
+      const rows = await this.db
+        .select({
+          bookId: schema.books.id,
+          primaryFileId: schema.books.primaryFileId,
+          primaryFileFormat: schema.bookFiles.format,
+        })
+        .from(schema.books)
+        .leftJoin(schema.bookFiles, eq(schema.bookFiles.id, schema.books.primaryFileId))
+        .where(inArray(schema.books.id, batch));
 
-    for (const row of rows) {
-      if (!row.primaryFileId) continue;
-      primaryFilesByBookId.set(row.bookId, row.primaryFileId);
-      if (row.primaryFileFormat && isAudioFormat(row.primaryFileFormat)) {
-        audiobookPrimaryFilesByBookId.set(row.bookId, row.primaryFileId);
+      for (const row of rows) {
+        if (!row.primaryFileId) continue;
+        primaryFilesByBookId.set(row.bookId, row.primaryFileId);
+        if (row.primaryFileFormat && isAudioFormat(row.primaryFileFormat)) {
+          audiobookPrimaryFilesByBookId.set(row.bookId, row.primaryFileId);
+        }
       }
     }
 
     return { primaryFilesByBookId, audiobookPrimaryFilesByBookId };
   }
 
-  async fetchTargetBookFiles(bookIds: number[]): Promise<Map<number, Array<{ id: number; hash: string | null; absolutePath: string }>>> {
-    const result = new Map<number, Array<{ id: number; hash: string | null; absolutePath: string }>>();
-    if (bookIds.length === 0) return result;
+  async fetchTargetBookFiles(bookIds: number[]): Promise<Map<number, TargetBookFile[]>> {
+    const result = new Map<number, TargetBookFile[]>();
+    const targetBookIds = uniqueNumbers(bookIds);
+    if (targetBookIds.length === 0) return result;
 
-    const rows = await this.db
-      .select({
-        id: schema.bookFiles.id,
-        bookId: schema.bookFiles.bookId,
-        hash: schema.bookFiles.fileHash,
-        absolutePath: schema.bookFiles.absolutePath,
-      })
-      .from(schema.bookFiles)
-      .where(inArray(schema.bookFiles.bookId, bookIds));
+    for (const batch of chunk(targetBookIds, BATCH_CHUNK_SIZE)) {
+      const rows = await this.db
+        .select({
+          id: schema.bookFiles.id,
+          bookId: schema.bookFiles.bookId,
+          hash: schema.bookFiles.fileHash,
+          absolutePath: schema.bookFiles.absolutePath,
+          format: schema.bookFiles.format,
+          sortOrder: schema.bookFiles.sortOrder,
+          durationSeconds: schema.bookFiles.durationSeconds,
+        })
+        .from(schema.bookFiles)
+        .where(inArray(schema.bookFiles.bookId, batch));
 
-    for (const row of rows) {
-      const files = result.get(row.bookId) ?? [];
-      files.push({ id: row.id, hash: row.hash, absolutePath: row.absolutePath });
-      result.set(row.bookId, files);
+      for (const row of rows) {
+        const files = result.get(row.bookId) ?? [];
+        files.push({
+          id: row.id,
+          hash: row.hash,
+          absolutePath: row.absolutePath,
+          format: row.format,
+          sortOrder: row.sortOrder,
+          durationSeconds: row.durationSeconds,
+        });
+        result.set(row.bookId, files);
+      }
+    }
+
+    for (const files of result.values()) {
+      files.sort((a, b) => (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER) || a.id - b.id);
     }
 
     return result;
@@ -558,17 +873,124 @@ export class MigrationImportRepository {
 
   async fetchLibraryIdsByBookIds(bookIds: number[]): Promise<Map<number, number>> {
     const result = new Map<number, number>();
-    if (bookIds.length === 0) return result;
+    const targetBookIds = uniqueNumbers(bookIds);
+    if (targetBookIds.length === 0) return result;
 
-    const rows = await this.db
-      .select({ id: schema.books.id, libraryId: schema.books.libraryId })
-      .from(schema.books)
-      .where(inArray(schema.books.id, bookIds));
+    for (const batch of chunk(targetBookIds, BATCH_CHUNK_SIZE)) {
+      const rows = await this.db
+        .select({ id: schema.books.id, libraryId: schema.books.libraryId })
+        .from(schema.books)
+        .where(inArray(schema.books.id, batch));
 
-    for (const row of rows) {
-      result.set(row.id, row.libraryId);
+      for (const row of rows) {
+        result.set(row.id, row.libraryId);
+      }
     }
 
     return result;
+  }
+
+  private async fetchTimeZonesByUserIds(userIds: number[]): Promise<Map<number, string>> {
+    const result = new Map<number, string>();
+    const targetUserIds = uniqueNumbers(userIds);
+    if (targetUserIds.length === 0) return result;
+
+    for (const userBatch of chunk(targetUserIds, BATCH_CHUNK_SIZE)) {
+      const rows = await this.db
+        .select({ id: schema.users.id, settings: schema.users.settings })
+        .from(schema.users)
+        .where(inArray(schema.users.id, userBatch));
+
+      for (const row of rows) {
+        result.set(row.id, resolveTimeZone((row.settings as { timezone?: unknown } | undefined)?.timezone, 'UTC'));
+      }
+    }
+    return result;
+  }
+
+  private async recomputeReadingDailyStats(userId: number, libraryId: number, days: string[], timeZone: string): Promise<void> {
+    const affectedDays = [...new Set(days)].sort();
+    if (affectedDays.length === 0) return;
+
+    await this.lockReadingDailyStats(userId, libraryId);
+
+    for (const dayBatch of chunk(affectedDays, BATCH_CHUNK_SIZE)) {
+      await this.db
+        .delete(schema.userReadingDailyStats)
+        .where(
+          and(
+            eq(schema.userReadingDailyStats.userId, userId),
+            eq(schema.userReadingDailyStats.libraryId, libraryId),
+            inArray(schema.userReadingDailyStats.day, dayBatch),
+          ),
+        );
+    }
+
+    const range = getDayRangeForDateKeys(affectedDays, timeZone);
+    if (!range) return;
+
+    const rows = await this.db
+      .select({
+        startedAt: schema.readingSessions.startedAt,
+        endedAt: schema.readingSessions.endedAt,
+        durationSeconds: schema.readingSessions.durationSeconds,
+        progressDelta: schema.readingSessions.progressDelta,
+      })
+      .from(schema.readingSessions)
+      .innerJoin(schema.books, eq(schema.books.id, schema.readingSessions.bookId))
+      .where(
+        and(
+          eq(schema.readingSessions.userId, userId),
+          eq(schema.books.libraryId, libraryId),
+          lt(schema.readingSessions.startedAt, range.end),
+          gt(schema.readingSessions.endedAt, range.start),
+        ),
+      );
+
+    const segments = aggregateReadingSessionDailyStats(
+      rows.map((row) => ({
+        startedAt: row.startedAt,
+        endedAt: row.endedAt,
+        durationSeconds: row.durationSeconds,
+        progressDelta: row.progressDelta ?? null,
+      })),
+      timeZone,
+      new Set(affectedDays),
+    );
+    await this.insertReadingDailyStatsSegments(userId, libraryId, segments);
+  }
+
+  private async lockReadingDailyStats(userId: number, libraryId: number): Promise<void> {
+    await this.db.execute(sql`select pg_advisory_xact_lock(${userId}::int, ${libraryId}::int)`);
+  }
+
+  private async insertReadingDailyStatsSegments(userId: number, libraryId: number, segments: ReadingDailyStatsSegment[]): Promise<void> {
+    if (segments.length === 0) return;
+
+    const now = new Date();
+    for (const batch of chunk(segments, BATCH_CHUNK_SIZE)) {
+      await this.db
+        .insert(schema.userReadingDailyStats)
+        .values(
+          batch.map((segment) => ({
+            userId,
+            libraryId,
+            day: segment.day,
+            readingSeconds: segment.readingSeconds,
+            progressDelta: segment.progressDelta,
+            sessionsCount: segment.sessionsCount,
+            updatedAt: now,
+          })),
+        )
+        .onConflictDoUpdate({
+          target: [schema.userReadingDailyStats.userId, schema.userReadingDailyStats.libraryId, schema.userReadingDailyStats.day],
+          set: {
+            readingSeconds: sql`excluded.reading_seconds`,
+            progressDelta: sql`excluded.progress_delta`,
+            sessionsCount: sql`excluded.sessions_count`,
+            updatedAt: now,
+          },
+        });
+    }
   }
 }

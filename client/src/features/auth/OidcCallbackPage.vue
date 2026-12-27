@@ -1,24 +1,30 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import type { OidcCallbackResponse } from '@bookorbit/types'
 import { OidcErrorCode } from '@bookorbit/types'
 import { setAccessToken } from '@/lib/api'
+import { CircleAlert, LoaderCircle } from '@lucide/vue'
+import AuthAlert from './components/AuthAlert.vue'
+import AuthShell from './components/AuthShell.vue'
 import { useAuth } from './composables/useAuth'
 import { useOidc, OidcLoginError } from './composables/useOidc'
 
-const OIDC_ERROR_MESSAGES: Record<string, string> = {
-  [OidcErrorCode.STATE_EXPIRED]: 'Your login session expired. Please try signing in again.',
-  [OidcErrorCode.TOKEN_EXCHANGE_FAILED]: 'Could not complete sign-in with your provider. Please try again or contact your administrator.',
-  [OidcErrorCode.USER_NOT_PROVISIONED]: 'Your account has not been set up. Contact your administrator for access.',
-  [OidcErrorCode.USER_INACTIVE]: 'Your account has been deactivated. Contact your administrator.',
-  [OidcErrorCode.PROVIDER_ERROR]: 'Your identity provider returned an error. Please try again.',
+const { t } = useI18n()
+
+const OIDC_ERROR_MESSAGE_KEYS: Record<string, string> = {
+  [OidcErrorCode.STATE_EXPIRED]: 'auth.oidc.errors.stateExpired',
+  [OidcErrorCode.TOKEN_EXCHANGE_FAILED]: 'auth.oidc.errors.tokenExchangeFailed',
+  [OidcErrorCode.USER_NOT_PROVISIONED]: 'auth.oidc.errors.userNotProvisioned',
+  [OidcErrorCode.USER_INACTIVE]: 'auth.oidc.errors.userInactive',
+  [OidcErrorCode.PROVIDER_ERROR]: 'auth.oidc.errors.providerError',
 }
 
-const PROVIDER_ERROR_DESCRIPTIONS: Record<string, string> = {
-  access_denied: 'Access was denied by the identity provider.',
-  login_required: 'Authentication is required. Please sign in again.',
-  interaction_required: 'Additional user interaction is required.',
+const PROVIDER_ERROR_DESCRIPTION_KEYS: Record<string, string> = {
+  access_denied: 'auth.oidc.providerErrors.accessDenied',
+  login_required: 'auth.oidc.providerErrors.loginRequired',
+  interaction_required: 'auth.oidc.providerErrors.interactionRequired',
 }
 
 const router = useRouter()
@@ -34,12 +40,13 @@ onMounted(async () => {
 
   if (errorParam) {
     const description = params.get('error_description')
-    error.value = PROVIDER_ERROR_DESCRIPTIONS[errorParam] ?? description ?? 'Your identity provider returned an error. Please try again.'
+    const descriptionKey = PROVIDER_ERROR_DESCRIPTION_KEYS[errorParam]
+    error.value = descriptionKey ? t(descriptionKey) : (description ?? t('auth.oidc.errors.providerError'))
     return
   }
 
   if (!code || !state) {
-    error.value = 'Missing code or state parameter'
+    error.value = t('auth.oidc.errors.missingCodeOrState')
     return
   }
 
@@ -67,31 +74,31 @@ onMounted(async () => {
       return
     }
   } catch (err) {
-    if (err instanceof OidcLoginError && err.errorCode && OIDC_ERROR_MESSAGES[err.errorCode]) {
-      error.value = OIDC_ERROR_MESSAGES[err.errorCode] ?? null
+    const messageKey = err instanceof OidcLoginError && err.errorCode ? OIDC_ERROR_MESSAGE_KEYS[err.errorCode] : undefined
+    if (messageKey) {
+      error.value = t(messageKey)
     } else {
-      error.value = err instanceof Error ? err.message : 'OIDC login failed'
+      error.value = err instanceof Error ? err.message : t('auth.oidc.loginFailed')
     }
   }
 })
 </script>
 
 <template>
-  <div class="min-h-screen flex items-center justify-center bg-background px-4">
-    <div class="w-full max-w-sm text-center">
-      <h1 class="text-2xl font-serif font-semibold text-foreground mb-6">Book<span class="text-primary"> Orbit</span></h1>
-
-      <div v-if="!error" class="space-y-3">
-        <div class="flex justify-center">
-          <div class="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-        </div>
-        <p class="text-sm text-muted-foreground">Completing sign in...</p>
-      </div>
-
-      <div v-else class="space-y-4">
-        <p class="text-sm text-destructive">{{ error }}</p>
-        <RouterLink to="/login" class="text-sm text-primary hover:underline">Try again</RouterLink>
-      </div>
+  <AuthShell :heading="error ? t('auth.oidc.loginFailed') : t('auth.oidc.completingSignIn')">
+    <div v-if="!error" class="flex py-2" role="status" :aria-label="t('auth.oidc.completingSignIn')">
+      <LoaderCircle :size="24" class="animate-spin text-primary" aria-hidden="true" />
     </div>
-  </div>
+
+    <template v-else>
+      <AuthAlert :icon="CircleAlert">{{ error }}</AuthAlert>
+      <p class="mt-6 text-sm">
+        <RouterLink
+          to="/login"
+          class="font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          >{{ t('auth.oidc.tryAgain') }}</RouterLink
+        >
+      </p>
+    </template>
+  </AuthShell>
 </template>

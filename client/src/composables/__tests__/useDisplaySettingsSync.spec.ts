@@ -12,18 +12,27 @@ function validDisplayPreferences(overrides: Partial<DisplayPreferences> = {}): D
     squareGridGap: 20,
     viewMode: 'grid',
     cardOverlays: ['progress-bar', 'format', 'rating'],
+    showJumpRails: true,
     smartScopeFilterExpanded: true,
     authorCoverSize: 140,
     authorCoverShape: 'circle',
+    authorRowDensity: 'comfortable',
+    authorCoverFallback: false,
     tableZebraStriping: false,
     tableDensity: 'comfortable',
     bookSpineOverlay: 'subtle',
+    showSpineOnComics: false,
     bookShadowStrength: 'strong',
     bookCoverDisplayMode: 'blurred-fit',
+    bookDetailCoverTint: 'duotone',
     cardInfoMode: 'hover-overlay',
     seriesCardCoverMode: 'stack',
     gridCardPrimaryLabel: 'hidden',
     gridCardSecondaryLabel: 'hidden',
+    thumbnailClickAction: 'reader',
+    openHighlightsInPeek: false,
+    placeholderCoverStyle: 'bauhaus',
+    formatBadgeStyle: 'primary',
     ...overrides,
   }
 }
@@ -143,9 +152,18 @@ describe('useDisplaySettingsSync', () => {
       '/api/v1/user-preferences/display',
       expect.objectContaining({
         method: 'PUT',
-        body: expect.stringContaining('"bookCoverDisplayMode":"fill-crop"'),
+        body: expect.any(String),
       }),
     )
+
+    const request = apiMock.mock.calls[0]?.[1] as RequestInit
+    expect(JSON.parse(request.body as string)).toMatchObject({
+      settings: {
+        authorRowDensity: 'comfortable',
+        authorCoverFallback: false,
+        bookCoverDisplayMode: 'fill-crop',
+      },
+    })
   })
 
   it('cancels a pending debounced save', async () => {
@@ -186,6 +204,60 @@ describe('useDisplaySettingsSync', () => {
       '/api/v1/user-preferences/display',
       expect.objectContaining({
         body: expect.stringContaining('"bookShadowStrength":"strong"'),
+      }),
+    )
+  })
+
+  it('syncs showJumpRails changes to the server', async () => {
+    vi.useFakeTimers()
+    const { apiMock, displaySettings, sync } = await loadModules()
+    apiMock.mockResolvedValue({ ok: true })
+
+    sync.initDisplaySettingsSync()
+    displaySettings.useDisplaySettings().showJumpRails.value = false
+    await vi.advanceTimersByTimeAsync(1500)
+
+    expect(apiMock).toHaveBeenCalledWith(
+      '/api/v1/user-preferences/display',
+      expect.objectContaining({
+        method: 'PUT',
+        body: expect.stringContaining('"showJumpRails":false'),
+      }),
+    )
+  })
+
+  it('syncs authorRowDensity changes to the server', async () => {
+    vi.useFakeTimers()
+    const { apiMock, displaySettings, sync } = await loadModules()
+    apiMock.mockResolvedValue({ ok: true })
+
+    sync.initDisplaySettingsSync()
+    displaySettings.useDisplaySettings().authorRowDensity.value = 'compact'
+    await vi.advanceTimersByTimeAsync(1500)
+
+    expect(apiMock).toHaveBeenCalledWith(
+      '/api/v1/user-preferences/display',
+      expect.objectContaining({
+        method: 'PUT',
+        body: expect.stringContaining('"authorRowDensity":"compact"'),
+      }),
+    )
+  })
+
+  it('syncs authorCoverFallback changes to the server', async () => {
+    vi.useFakeTimers()
+    const { apiMock, displaySettings, sync } = await loadModules()
+    apiMock.mockResolvedValue({ ok: true })
+
+    sync.initDisplaySettingsSync()
+    displaySettings.useDisplaySettings().authorCoverFallback.value = true
+    await vi.advanceTimersByTimeAsync(1500)
+
+    expect(apiMock).toHaveBeenCalledWith(
+      '/api/v1/user-preferences/display',
+      expect.objectContaining({
+        method: 'PUT',
+        body: expect.stringContaining('"authorCoverFallback":true'),
       }),
     )
   })
@@ -306,5 +378,49 @@ describe('useDisplaySettingsSync', () => {
     const s = displaySettings.useDisplaySettings()
     expect(s.gridCardPrimaryLabel.value).toBe('series-title')
     expect(s.gridCardSecondaryLabel.value).toBe('author')
+  })
+
+  it('no longer sends the retired thumbnail click setting to the server', async () => {
+    vi.useFakeTimers()
+    const { apiMock, displaySettings, sync } = await loadModules()
+    apiMock.mockResolvedValue({ ok: true })
+
+    sync.initDisplaySettingsSync()
+    displaySettings.useDisplaySettings().cardInfoMode.value = 'below-cover'
+    await vi.advanceTimersByTimeAsync(1500)
+
+    const body = String((apiMock.mock.calls.at(-1)?.[1] as { body?: string } | undefined)?.body)
+    expect(body).toContain('"cardInfoMode":"below-cover"')
+    expect(body).not.toContain('thumbnailClickAction')
+  })
+
+  it('syncs openHighlightsInPeek changes to the server', async () => {
+    vi.useFakeTimers()
+    const { apiMock, displaySettings, sync } = await loadModules()
+    apiMock.mockResolvedValue({ ok: true })
+
+    sync.initDisplaySettingsSync()
+    displaySettings.useDisplaySettings().openHighlightsInPeek.value = true
+    await vi.advanceTimersByTimeAsync(1500)
+
+    expect(apiMock).toHaveBeenCalledWith(
+      '/api/v1/user-preferences/display',
+      expect.objectContaining({
+        method: 'PUT',
+        body: expect.stringContaining('"openHighlightsInPeek":true'),
+      }),
+    )
+  })
+
+  it('loads openHighlightsInPeek from the server', async () => {
+    const { apiMock, displaySettings, sync } = await loadModules()
+    apiMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ settings: validDisplayPreferences({ openHighlightsInPeek: true }) }),
+    })
+
+    await sync.loadDisplaySettingsFromServer()
+
+    expect(displaySettings.useDisplaySettings().openHighlightsInPeek.value).toBe(true)
   })
 })

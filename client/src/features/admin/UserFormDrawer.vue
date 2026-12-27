@@ -1,510 +1,659 @@
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
-import { X } from 'lucide-vue-next'
-import { api } from '@/lib/api'
-import { Permission, PERMISSION_LABELS } from '@bookorbit/types'
-import type { AuthUser } from '@bookorbit/types'
+import { computed, ref, toRef, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useMediaQuery } from '@vueuse/core'
-import ContentFilterChipInput from '@/components/ui/ContentFilterChipInput.vue'
-import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
+import {
+  ChevronLeft,
+  ChevronRight,
+  KeyRound,
+  KeySquare,
+  Library as LibraryIcon,
+  ShieldCheck,
+  SlidersHorizontal,
+  TriangleAlert,
+  UserRound,
+  X,
+  type LucideIcon,
+} from '@lucide/vue'
+import { Permission, type PasswordResetLink } from '@bookorbit/types'
+import { Button } from '@/components/ui/button'
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet'
 import Badge from '@/components/ui/badge/Badge.vue'
-import { useTagSearchWithIds, useGenreSearchWithIds } from './composables/useContentFilterSearch'
+import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
+import { formatDate, formatDateTime, formatList, formatNumber } from '@/i18n/formatters'
+import StatusPill from './components/StatusPill.vue'
+import UserKindleRecipients from './components/UserKindleRecipients.vue'
+import UserPermissionsSection from './components/UserPermissionsSection.vue'
+import UserRestrictionsSection from './components/UserRestrictionsSection.vue'
+import ApiKeyManager from '@/features/api-keys/components/ApiKeyManager.vue'
+import { useUserForm, type UserFormSection, type UserFormTarget } from './composables/useUserForm'
 
-interface Library {
+interface LibraryOption {
   id: number
   name: string
-}
-
-interface NamedItem {
-  id: number
-  name: string
+  bookCount?: number
 }
 
 const props = defineProps<{
-  user: Partial<AuthUser> | null
-  libraries: Library[]
+  user: UserFormTarget | null
+  libraries: LibraryOption[]
+  defaultLibraryIds?: number[]
+  startingPermissions?: Permission[]
+  canManageRecipients?: boolean
+  canManageSuperuser?: boolean
+  currentUserId?: number
+  canDelete?: boolean
+  passwordLoginEnabled?: boolean
+  /** Whether the viewer may manage this person's API keys (`manage_users`). */
+  canManageApiKeys?: boolean
 }>()
 
 const emit = defineEmits<{
   close: []
-  saved: [resetUrl?: string]
+  saved: [resetLink?: PasswordResetLink]
+  requestSuperuserChange: [isSuperuser: boolean]
+  delete: []
 }>()
 
-const PERMISSION_GROUPS: { label: string; permissions: Permission[] }[] = [
-  {
-    label: 'Content',
-    permissions: [Permission.LibraryDownload, Permission.LibraryUpload, Permission.LibraryEditMetadata, Permission.LibraryDeleteBooks],
-  },
-  {
-    label: 'Devices & Access',
-    permissions: [Permission.KoboSync, Permission.KoreaderSync, Permission.HardcoverSync, Permission.OpdsAccess, Permission.BookDockAccess],
-  },
-  {
-    label: 'Email',
-    permissions: [Permission.EmailSend, Permission.ManageEmail],
-  },
-  {
-    label: 'Administration',
-    permissions: [Permission.ManageLibraries, Permission.ManageMetadataConfig, Permission.ManageAppSettings, Permission.ManageUsers],
-  },
-  {
-    label: 'Restrictions',
-    permissions: [Permission.DemoRestricted],
-  },
-]
+const { t } = useI18n()
 
-const name = ref('')
-const username = ref('')
-const email = ref('')
-const active = ref(true)
-const isSharedAccount = ref(false)
-const selectedPermissionNames = ref<Set<string>>(new Set())
-const selectedLibraryIds = ref<Set<number>>(new Set())
-const error = ref<string | null>(null)
-const loading = ref(false)
-const libraryAccessOpen = ref(true)
-const permissionGroupOpen = ref<Record<string, boolean>>({})
-const contentFiltersOpen = ref(false)
+const {
+  name,
+  username,
+  email,
+  kindleEmail,
+  active,
+  isSharedAccount,
+  selectedPermissionNames,
+  selectedLibraryIds,
+  editorLibraryIds,
+  savedLibraryIds,
+  includeTagItems,
+  excludeTagItems,
+  includeGenreItems,
+  excludeGenreItems,
+  seeOwnRequestedBooks,
+  contentFiltersEnabled,
+  loading,
+  error,
+  errorKey,
+  isEdit,
+  isSuperuserTarget,
+  grantedCount,
+  totalPermissions,
+  restrictionState,
+  changeCount,
+  toggleLibrary,
+  setLibraries,
+  togglePermission,
+  applyPreset,
+  setContentFiltersEnabled,
+  save,
+} = useUserForm(toRef(props, 'user'), toRef(props, 'defaultLibraryIds'), toRef(props, 'startingPermissions'))
 
-const includeTagItems = ref<NamedItem[]>([])
-const excludeTagItems = ref<NamedItem[]>([])
-const includeGenreItems = ref<NamedItem[]>([])
-const excludeGenreItems = ref<NamedItem[]>([])
+/** Below this the sheet is too narrow to carry the rail, so sections become a drill-in list. */
+const isWide = useMediaQuery('(min-width: 768px)')
+const isNarrowViewport = useMediaQuery('(max-width: 639px)')
 
-const currentTab = ref<'general' | 'access' | 'restrictions'>('general')
-const restrictionsEnabled = ref(false)
+const open = ref(true)
+const activeSection = ref<UserFormSection | null>(null)
 
-const { search: searchTags } = useTagSearchWithIds()
-const { search: searchGenres } = useGenreSearchWithIds()
+const side = computed(() => (isNarrowViewport.value ? ('bottom' as const) : ('right' as const)))
+const sizeClass = computed(() => (isNarrowViewport.value ? 'h-full rounded-none' : 'w-full sm:max-w-[52.5rem]'))
 
-const isEdit = computed(() => !!props.user?.id)
-const isSuperuserTarget = computed(() => !!props.user?.isSuperuser)
-const isMobile = useMediaQuery('(max-width: 767px)')
+const showSectionMenu = computed(() => !isWide.value && activeSection.value === null)
+const showBackButton = computed(() => !isWide.value && activeSection.value !== null)
+const isOwnAccount = computed(() => props.user?.id === props.currentUserId)
+const canChangeSuperuser = computed(
+  () =>
+    isEdit.value &&
+    props.canManageSuperuser === true &&
+    props.currentUserId !== undefined &&
+    !isOwnAccount.value &&
+    props.user?.provisioningMethod !== 'shared',
+)
 
-function toggleLibrary(libraryId: number) {
-  if (selectedLibraryIds.value.has(libraryId)) {
-    selectedLibraryIds.value.delete(libraryId)
-  } else {
-    selectedLibraryIds.value.add(libraryId)
-  }
-}
-
-const hasRestrictions = computed(() => {
-  return (
-    includeTagItems.value.length > 0 || excludeTagItems.value.length > 0 || includeGenreItems.value.length > 0 || excludeGenreItems.value.length > 0
-  )
+const headerTitle = computed(() => {
+  if (isEdit.value) return name.value || username.value || t('adminFeature.userForm.editUser')
+  return isSharedAccount.value ? t('adminFeature.userForm.createSharedAccount') : t('adminFeature.userForm.createUser')
 })
 
-function applyPreset(preset: 'standard' | 'admin' | 'clear') {
-  if (preset === 'clear') {
-    selectedPermissionNames.value.clear()
-  } else if (preset === 'admin') {
-    const all = PERMISSION_GROUPS.flatMap((g) => g.permissions)
-    selectedPermissionNames.value = new Set(all)
-  } else if (preset === 'standard') {
-    selectedPermissionNames.value = new Set([
-      Permission.LibraryDownload,
-      Permission.KoboSync,
-      Permission.KoreaderSync,
-      Permission.HardcoverSync,
-      Permission.OpdsAccess,
-      Permission.BookDockAccess,
-    ])
+const avatarInitial = computed(() => (name.value || username.value || '?').trim().charAt(0).toUpperCase())
+
+const signInMethod = computed(() => {
+  const method = props.user?.provisioningMethod ?? 'local'
+  if (method === 'oidc') return t('adminFeature.userForm.signInMethods.oidc')
+  if (method === 'shared') return t('adminFeature.userForm.signInMethods.shared')
+  return t('adminFeature.userForm.signInMethods.password')
+})
+
+const createdLabel = computed(() => (props.user?.createdAt ? formatDate(new Date(props.user.createdAt), { dateStyle: 'medium' }) : null))
+
+const lockedUntil = computed(() => {
+  const value = props.user?.lockedUntil
+  if (!value) return null
+  const until = new Date(value)
+  return until.getTime() > Date.now() ? until : null
+})
+
+const restrictionSummary = computed(() => {
+  switch (restrictionState.value) {
+    case 'both':
+      return t('adminFeature.userForm.sectionSummary.restrictionsBoth')
+    case 'content':
+      return t('adminFeature.userForm.sectionSummary.restrictionsContent')
+    case 'demo':
+      return t('adminFeature.userForm.sectionSummary.restrictionsDemo')
+    default:
+      return t('adminFeature.userForm.sectionSummary.restrictionsNone')
   }
+})
+
+const profileSummary = computed(() => {
+  if (!isEdit.value) return t('adminFeature.userForm.sectionSummary.newAccount')
+  if (lockedUntil.value) return t('adminFeature.usersPage.lockedBadge')
+  return active.value ? t('adminFeature.userForm.active') : t('adminFeature.userForm.suspended')
+})
+
+/**
+ * Keys belong to an existing person who signs in. A manager who is not an administrator cannot
+ * touch an administrator's keys, so the section is not offered rather than failing on open.
+ */
+const showApiKeys = computed(
+  () =>
+    isEdit.value &&
+    props.user?.id !== undefined &&
+    props.user.provisioningMethod !== 'shared' &&
+    props.canManageApiKeys === true &&
+    (props.user.isSuperuser !== true || props.canManageSuperuser === true),
+)
+
+const apiKeyOwnerLibraries = computed(() => {
+  if (props.user?.isSuperuser) return props.libraries
+  const visible = new Set(savedLibraryIds.value)
+  return props.libraries.filter((library) => visible.has(library.id))
+})
+
+interface SectionEntry {
+  id: UserFormSection
+  label: string
+  summary: string
+  icon: LucideIcon
 }
 
+const sections = computed<SectionEntry[]>(() => [
+  { id: 'profile', label: t('adminFeature.userForm.sections.profile'), summary: profileSummary.value, icon: UserRound },
+  {
+    id: 'libraries',
+    label: t('adminFeature.userForm.sections.libraries'),
+    summary: t('adminFeature.userForm.sectionSummary.libraries', {
+      selected: formatNumber(selectedLibraryIds.value.size),
+      total: formatNumber(props.libraries.length),
+    }),
+    icon: LibraryIcon,
+  },
+  {
+    id: 'permissions',
+    label: t('adminFeature.userForm.sections.permissions'),
+    summary: t('adminFeature.userForm.sectionSummary.permissions', { count: grantedCount.value }),
+    icon: KeyRound,
+  },
+  { id: 'restrictions', label: t('adminFeature.userForm.sections.restrictions'), summary: restrictionSummary.value, icon: SlidersHorizontal },
+  ...(showApiKeys.value
+    ? [{ id: 'apiKeys' as const, label: t('apiKeys.admin.section'), summary: t('apiKeys.admin.sectionSummary'), icon: KeySquare }]
+    : []),
+])
+
+const activeSectionLabel = computed(() => sections.value.find((section) => section.id === activeSection.value)?.label ?? '')
+
+const allLibrariesSelected = computed(() => props.libraries.length > 0 && selectedLibraryIds.value.size === props.libraries.length)
+
+const libraryReach = computed(() => {
+  const counted = props.libraries.filter((library) => library.bookCount !== undefined)
+  if (counted.length === 0) return null
+  const total = counted.reduce((sum, library) => sum + (library.bookCount ?? 0), 0)
+  const selected = counted.filter((library) => selectedLibraryIds.value.has(library.id)).reduce((sum, library) => sum + (library.bookCount ?? 0), 0)
+  return { selected: formatNumber(selected), total: formatNumber(total) }
+})
+
+/**
+ * Edit metadata only works on libraries where the account is Editor or Owner, which is set on
+ * each library rather than here. Say so wherever that leaves the permission short of the selection.
+ */
+const permissionNotes = computed(() => {
+  if (isSuperuserTarget.value || !selectedPermissionNames.value.has(Permission.LibraryEditMetadata)) return {}
+  const selectedLibraries = props.libraries.filter((library) => selectedLibraryIds.value.has(library.id))
+  const viewerOnly = selectedLibraries.filter((library) => !editorLibraryIds.value.has(library.id))
+  if (selectedLibraries.length > 0 && viewerOnly.length === 0) return {}
+  const note =
+    viewerOnly.length === selectedLibraries.length
+      ? { text: t('adminFeature.userForm.permissionNotes.editMetadataNowhere'), warning: true }
+      : {
+          text: t('adminFeature.userForm.permissionNotes.editMetadataExcept', { libraries: formatList(viewerOnly.map((library) => library.name)) }),
+          warning: false,
+        }
+  return { [Permission.LibraryEditMetadata]: note }
+})
+
+const errorMessage = computed(() => {
+  if (error.value) return error.value
+  if (!errorKey.value) return null
+  return t(`adminFeature.userForm.errors.${errorKey.value}`)
+})
+
 watch(
-  hasRestrictions,
-  (val) => {
-    if (val) restrictionsEnabled.value = true
+  isWide,
+  (wide) => {
+    if (wide && activeSection.value === null) activeSection.value = 'profile'
   },
   { immediate: true },
 )
 
 watch(
   () => props.user,
-  async (u) => {
-    name.value = u?.name ?? ''
-    username.value = u?.username ?? ''
-    email.value = u?.email ?? ''
-    active.value = u?.active ?? true
-    isSharedAccount.value = u?.provisioningMethod === 'shared'
-    selectedPermissionNames.value = new Set(u?.permissions?.filter((p) => p !== '*') ?? [])
-    selectedLibraryIds.value = new Set()
-    error.value = null
-    includeTagItems.value = []
-    excludeTagItems.value = []
-    includeGenreItems.value = []
-    excludeGenreItems.value = []
+  () => {
+    activeSection.value = isWide.value ? 'profile' : null
+  },
+)
 
-    if (u?.id) {
-      const [libRes, filtersRes] = await Promise.all([
-        api(`/api/v1/users/${u.id}/libraries`),
-        !u.isSuperuser ? api(`/api/v1/users/${u.id}/content-filters`) : Promise.resolve(null),
-      ])
-      if (libRes.ok) {
-        const ids: number[] = await libRes.json()
-        selectedLibraryIds.value = new Set(ids)
-      }
-      if (filtersRes?.ok) {
-        const filters = await filtersRes.json()
-        includeTagItems.value = filters.includeTags ?? []
-        excludeTagItems.value = filters.excludeTags ?? []
-        includeGenreItems.value = filters.includeGenres ?? []
-        excludeGenreItems.value = filters.excludeGenres ?? []
-      }
-    }
-
-    libraryAccessOpen.value = !isMobile.value
-    permissionGroupOpen.value = Object.fromEntries(PERMISSION_GROUPS.map((group) => [group.label, !isMobile.value]))
-    contentFiltersOpen.value = false
-    currentTab.value = 'general'
+watch(
+  [() => props.user, () => props.passwordLoginEnabled],
+  ([user, passwordLoginEnabled]) => {
+    if (!user && passwordLoginEnabled !== true) isSharedAccount.value = true
   },
   { immediate: true },
 )
 
-watch(isMobile, (mobile) => {
-  libraryAccessOpen.value = !mobile
-  permissionGroupOpen.value = Object.fromEntries(PERMISSION_GROUPS.map((group) => [group.label, !mobile]))
-})
+function selectSection(section: UserFormSection) {
+  activeSection.value = section
+}
 
-function togglePermission(permName: string) {
-  if (selectedPermissionNames.value.has(permName)) {
-    selectedPermissionNames.value.delete(permName)
-  } else {
-    selectedPermissionNames.value.add(permName)
-  }
+function backToSections() {
+  activeSection.value = null
+}
+
+function handleOpenChange(value: boolean) {
+  if (!value) emit('close')
+}
+
+function handleClose() {
+  open.value = false
+  emit('close')
+}
+
+function handleDelete() {
+  emit('delete')
+}
+
+function requestSuperuserChange() {
+  if (!canChangeSuperuser.value) return
+  emit('requestSuperuserChange', !isSuperuserTarget.value)
+}
+
+function toggleAllLibraries() {
+  setLibraries(allLibrariesSelected.value ? [] : props.libraries.map((library) => library.id))
 }
 
 async function handleSubmit() {
-  error.value = null
-  loading.value = true
-  try {
-    const trimmedEmail = email.value.trim()
-
-    if (isEdit.value) {
-      const res = await api(`/api/v1/users/${props.user!.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: name.value, email: trimmedEmail || undefined, active: active.value }),
-      })
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        error.value = err.message ?? 'Failed to update user'
-        return
-      }
-
-      const permRes = await api(`/api/v1/users/${props.user!.id}/permissions`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ permissionNames: [...selectedPermissionNames.value] }),
-      })
-      if (!permRes.ok) {
-        const err = await permRes.json().catch(() => ({}))
-        error.value = err.message ?? 'Failed to update permissions'
-        return
-      }
-
-      const libRes = await api(`/api/v1/users/${props.user!.id}/libraries`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ libraryIds: [...selectedLibraryIds.value] }),
-      })
-      if (!libRes.ok) {
-        const err = await libRes.json().catch(() => ({}))
-        error.value = err.message ?? 'Failed to update library access'
-        return
-      }
-
-      if (!isSuperuserTarget.value) {
-        const cfRes = await api(`/api/v1/users/${props.user!.id}/content-filters`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            includeTagIds: includeTagItems.value.map((i) => i.id),
-            excludeTagIds: excludeTagItems.value.map((i) => i.id),
-            includeGenreIds: includeGenreItems.value.map((i) => i.id),
-            excludeGenreIds: excludeGenreItems.value.map((i) => i.id),
-          }),
-        })
-        if (!cfRes.ok) {
-          const err = await cfRes.json().catch(() => ({}))
-          error.value = err.message ?? 'Failed to update content filters'
-          return
-        }
-      }
-    } else {
-      if (!isSharedAccount.value && !trimmedEmail) {
-        error.value = 'Email is required'
-        return
-      }
-
-      if (isSharedAccount.value) {
-        const res = await api('/api/v1/users/shared', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: name.value,
-            username: username.value,
-            email: trimmedEmail || undefined,
-            permissionNames: [...selectedPermissionNames.value],
-            libraryIds: [...selectedLibraryIds.value],
-          }),
-        })
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}))
-          error.value = err.message ?? 'Failed to create shared account'
-          return
-        }
-        emit('saved')
-        return
-      }
-
-      const res = await api('/api/v1/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: name.value,
-          username: username.value,
-          email: trimmedEmail,
-          permissionNames: [...selectedPermissionNames.value],
-          libraryIds: [...selectedLibraryIds.value],
-        }),
-      })
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        error.value = err.message ?? 'Failed to create user'
-        return
-      }
-      const data = await res.json()
-      emit('saved', data.resetUrl)
-      return
-    }
-
-    emit('saved')
-  } finally {
-    loading.value = false
+  const result = await save()
+  if (!result.ok) {
+    if (result.section) activeSection.value = result.section
+    return
   }
+  emit('saved', result.resetLink)
 }
 </script>
 
 <template>
-  <div class="fixed inset-0 z-[60] flex" @click.self="emit('close')">
-    <div class="fixed inset-0 bg-black/40" @click="emit('close')" />
-    <div class="relative ml-auto flex h-full w-full max-w-md flex-col bg-card shadow-xl">
-      <div class="flex items-center justify-between px-6 pt-5 pb-4">
-        <div class="flex items-center gap-3">
-          <h2 class="text-base font-semibold text-foreground">
-            {{ isEdit ? name || username || 'Edit User' : isSharedAccount ? 'Create Shared Account' : 'Create User' }}
-          </h2>
-          <Badge
-            v-if="isSharedAccount"
-            variant="secondary"
-            class="bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20 hover:bg-amber-500/20"
-            >Shared</Badge
-          >
-          <div v-if="isEdit" class="flex items-center gap-2">
-            <ToggleSwitch v-model="active" />
-            <span class="text-xs text-muted-foreground">{{ active ? 'Active' : 'Suspended' }}</span>
-          </div>
-        </div>
-        <button @click="emit('close')" class="text-muted-foreground hover:text-foreground">
-          <X :size="16" />
-        </button>
-      </div>
+  <Sheet :open="open" @update:open="handleOpenChange">
+    <SheetContent :side="side" hide-close class="gap-0 p-0" :class="sizeClass">
+      <SheetTitle class="sr-only">{{ headerTitle }}</SheetTitle>
+      <SheetDescription class="sr-only">{{ t('adminFeature.userForm.drawerDescription') }}</SheetDescription>
 
-      <div class="px-6 border-b border-border flex gap-6">
-        <button
-          type="button"
-          v-for="tab in ['general', 'access', 'restrictions'] as const"
-          :key="tab"
-          class="pb-3 text-sm font-medium border-b-2 transition-colors capitalize"
-          :class="currentTab === tab ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'"
-          @click="currentTab = tab"
+      <header class="flex shrink-0 items-center gap-3 border-b border-border px-4 py-3 sm:px-5">
+        <Button v-if="showBackButton" variant="ghost" size="icon-sm" type="button" :aria-label="t('common.back')" @click="backToSections">
+          <ChevronLeft :size="18" aria-hidden="true" />
+        </Button>
+        <span
+          v-else-if="isEdit"
+          aria-hidden="true"
+          class="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary/15 text-sm font-semibold text-primary"
         >
-          {{ tab }}
-        </button>
-      </div>
+          {{ avatarInitial }}
+        </span>
 
-      <form @submit.prevent="handleSubmit" class="flex-1 overflow-y-auto px-6 py-6 space-y-5">
-        <div v-if="currentTab === 'general'" class="space-y-5">
-          <div v-if="!isEdit" class="rounded-md border border-border px-4 py-3">
-            <label class="flex items-start gap-3 cursor-pointer">
-              <input id="isShared" v-model="isSharedAccount" type="checkbox" class="mt-0.5 h-4 w-4 rounded border-input" />
-              <div>
-                <p class="text-sm font-medium text-foreground">Shared account</p>
-                <p class="text-xs text-muted-foreground mt-0.5">No password. Access is granted via magic links only.</p>
-              </div>
-            </label>
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2">
+            <h2 class="truncate text-base font-semibold text-foreground">{{ showBackButton ? activeSectionLabel : headerTitle }}</h2>
+            <StatusPill v-if="isEdit && !showBackButton" :tone="active ? 'success' : 'danger'" class="shrink-0">
+              {{ active ? t('adminFeature.userForm.active') : t('adminFeature.userForm.suspended') }}
+            </StatusPill>
+            <Badge v-if="isSharedAccount && !showBackButton" variant="secondary" class="shrink-0">
+              {{ t('adminFeature.userForm.sharedBadge') }}
+            </Badge>
           </div>
-          <div v-else-if="isSharedAccount" class="rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
-            <p class="text-sm text-amber-600 dark:text-amber-400 font-medium">Shared account</p>
-            <p class="text-xs text-muted-foreground mt-0.5">Manage login links from Settings - Magic Links.</p>
-          </div>
-
-          <div v-if="!isEdit" class="space-y-1.5">
-            <label class="settings-label">Username</label>
-            <input
-              v-model="username"
-              type="text"
-              required
-              class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <label class="settings-label">Full name</label>
-            <input
-              v-model="name"
-              type="text"
-              required
-              class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <label class="settings-label">
-              Email
-              <span v-if="isSharedAccount && !isEdit" class="text-muted-foreground font-normal">(optional)</span>
-            </label>
-            <input
-              v-model="email"
-              type="email"
-              :required="!isEdit && !isSharedAccount"
-              class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
-            />
-          </div>
+          <p v-if="showBackButton" class="mt-0.5 truncate text-xs text-muted-foreground">{{ headerTitle }}</p>
+          <p v-else-if="isEdit" class="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            <span class="truncate font-mono">@{{ username }}</span>
+            <template v-if="email">
+              <span aria-hidden="true">&middot;</span>
+              <span class="truncate">{{ email }}</span>
+            </template>
+            <template v-if="isWide">
+              <span aria-hidden="true">&middot;</span>
+              <span class="shrink-0">{{ signInMethod }}</span>
+            </template>
+          </p>
+          <p v-else class="mt-0.5 text-xs text-muted-foreground">
+            {{ startingPermissions?.length ? t('adminFeature.userForm.startingPermissionsHint') : t('adminFeature.userForm.createHint') }}
+          </p>
         </div>
 
-        <div v-if="currentTab === 'access'" class="space-y-6">
-          <div v-if="libraries.length > 0" class="space-y-3">
-            <label class="settings-label">Library Access</label>
-            <div class="space-y-1.5 rounded-md border border-border p-3">
-              <label v-for="lib in libraries" :key="lib.id" class="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  :checked="selectedLibraryIds.has(lib.id)"
-                  @change="toggleLibrary(lib.id)"
-                  class="h-4 w-4 rounded border-input"
-                />
-                <span class="text-sm text-foreground">{{ lib.name }}</span>
-              </label>
-            </div>
-            <p v-if="selectedLibraryIds.size === 0" class="text-xs text-muted-foreground">No libraries selected. User cannot view any books.</p>
-          </div>
+        <Button variant="ghost" size="icon-sm" type="button" :aria-label="t('common.close')" @click="handleClose">
+          <X :size="16" aria-hidden="true" />
+        </Button>
+      </header>
 
-          <div class="space-y-3">
-            <div class="flex items-center justify-between">
-              <label class="settings-label">Permissions</label>
-              <div class="flex items-center gap-2">
-                <button type="button" @click="applyPreset('standard')" class="text-xs text-muted-foreground hover:text-foreground">Standard</button>
-                <span class="text-muted-foreground/30">•</span>
-                <button type="button" @click="applyPreset('admin')" class="text-xs text-muted-foreground hover:text-foreground">Admin</button>
-                <span class="text-muted-foreground/30">•</span>
-                <button type="button" @click="applyPreset('clear')" class="text-xs text-muted-foreground hover:text-foreground">Clear All</button>
-              </div>
-            </div>
-
-            <div class="space-y-5">
-              <div v-for="group in PERMISSION_GROUPS" :key="group.label" class="space-y-2">
-                <p class="text-xs font-medium uppercase tracking-wide text-muted-foreground">{{ group.label }}</p>
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-                  <label v-for="permName in group.permissions" :key="permName" class="flex cursor-pointer items-start gap-2">
-                    <input
-                      type="checkbox"
-                      :checked="selectedPermissionNames.has(permName)"
-                      @change="togglePermission(permName)"
-                      class="mt-0.5 h-4 w-4 rounded border-input"
-                    />
-                    <span class="text-sm text-foreground leading-tight">{{ PERMISSION_LABELS[permName] ?? permName }}</span>
-                  </label>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div v-if="currentTab === 'restrictions'" class="space-y-5">
-          <div v-if="isSuperuserTarget" class="rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
-            <p class="text-sm text-amber-600 dark:text-amber-400 font-medium">Superuser Target</p>
-            <p class="text-xs text-muted-foreground mt-0.5">Content restrictions cannot be applied to superusers.</p>
-          </div>
-          <template v-else>
-            <div
-              v-if="!restrictionsEnabled"
-              class="rounded-md border border-dashed border-border px-4 py-8 text-center flex flex-col items-center gap-3"
-            >
-              <div class="space-y-1">
-                <p class="text-sm font-medium text-foreground">No content restrictions</p>
-                <p class="text-xs text-muted-foreground">This user has full access to all books in their assigned libraries.</p>
-              </div>
+      <div class="flex min-h-0 flex-1">
+        <nav v-if="isWide" :aria-label="t('adminFeature.userForm.sectionsLabel')" class="w-52 shrink-0 border-e border-border bg-card p-2.5">
+          <ul class="space-y-0.5">
+            <li v-for="section in sections" :key="section.id">
               <button
                 type="button"
-                @click="restrictionsEnabled = true"
-                class="text-xs font-medium text-primary hover:text-primary/80 bg-primary/10 hover:bg-primary/20 px-3 py-1.5 rounded-md transition-colors"
+                class="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-start transition-colors"
+                :class="activeSection === section.id ? 'bg-primary/10' : 'hover:bg-muted'"
+                :aria-current="activeSection === section.id ? 'true' : undefined"
+                @click="selectSection(section.id)"
               >
-                + Add Content Restrictions
+                <component
+                  :is="section.icon"
+                  :size="15"
+                  class="mt-0.5 shrink-0"
+                  :class="activeSection === section.id ? 'text-primary' : 'text-muted-foreground'"
+                  aria-hidden="true"
+                />
+                <span class="min-w-0">
+                  <span class="block truncate text-sm font-medium" :class="activeSection === section.id ? 'text-primary' : 'text-foreground'">
+                    {{ section.label }}
+                  </span>
+                  <span class="mt-0.5 block truncate text-xs text-muted-foreground">{{ section.summary }}</span>
+                </span>
               </button>
-            </div>
-            <div v-else class="space-y-5">
-              <div class="flex items-center justify-between">
-                <p class="text-sm font-medium text-foreground">Content Restrictions</p>
-                <button
-                  type="button"
-                  v-if="!hasRestrictions"
-                  @click="restrictionsEnabled = false"
-                  class="text-xs text-muted-foreground hover:text-foreground"
-                >
-                  Remove
-                </button>
-              </div>
+            </li>
+          </ul>
+        </nav>
 
+        <div class="@container min-w-0 flex-1 overflow-y-auto p-4 sm:p-5">
+          <ul v-if="showSectionMenu" class="space-y-2">
+            <li v-for="section in sections" :key="section.id">
+              <button
+                type="button"
+                class="flex w-full items-center gap-3 rounded-lg border border-border bg-card px-3 py-3 text-start"
+                @click="selectSection(section.id)"
+              >
+                <component :is="section.icon" :size="17" class="shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span class="min-w-0 flex-1">
+                  <span class="block truncate text-sm font-medium text-foreground">{{ section.label }}</span>
+                  <span class="mt-0.5 block truncate text-xs text-muted-foreground">{{ section.summary }}</span>
+                </span>
+                <ChevronRight :size="16" class="shrink-0 text-muted-foreground" aria-hidden="true" />
+              </button>
+            </li>
+          </ul>
+
+          <section v-else-if="activeSection === 'profile'" class="space-y-5">
+            <label
+              v-if="!isEdit && passwordLoginEnabled"
+              class="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-card px-3 py-2.5"
+            >
+              <input v-model="isSharedAccount" type="checkbox" class="mt-0.5 size-4 shrink-0 rounded-xs border-input accent-primary" />
+              <span>
+                <span class="block text-sm font-medium text-foreground">{{ t('adminFeature.userForm.sharedAccount') }}</span>
+                <span class="settings-hint block">{{ t('adminFeature.userForm.sharedAccountHint') }}</span>
+              </span>
+            </label>
+
+            <div class="grid gap-3 @lg:grid-cols-2">
               <div class="space-y-1.5">
-                <label class="text-xs font-medium text-foreground"
-                  >Include tags <span class="text-muted-foreground font-normal">(show only books with these tags)</span></label
-                >
-                <ContentFilterChipInput v-model="includeTagItems" placeholder="Search tags..." :search-fn="searchTags" />
+                <label for="user-form-name" class="settings-label block">{{ t('adminFeature.userForm.fullName') }}</label>
+                <input
+                  id="user-form-name"
+                  v-model="name"
+                  type="text"
+                  required
+                  class="h-9 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
               </div>
               <div class="space-y-1.5">
-                <label class="text-xs font-medium text-foreground"
-                  >Exclude tags <span class="text-muted-foreground font-normal">(hide books with these tags)</span></label
-                >
-                <ContentFilterChipInput v-model="excludeTagItems" placeholder="Search tags..." :search-fn="searchTags" />
-              </div>
-              <div class="space-y-1.5">
-                <label class="text-xs font-medium text-foreground"
-                  >Include genres <span class="text-muted-foreground font-normal">(show only books with these genres)</span></label
-                >
-                <ContentFilterChipInput v-model="includeGenreItems" placeholder="Search genres..." :search-fn="searchGenres" />
-              </div>
-              <div class="space-y-1.5">
-                <label class="text-xs font-medium text-foreground"
-                  >Exclude genres <span class="text-muted-foreground font-normal">(hide books with these genres)</span></label
-                >
-                <ContentFilterChipInput v-model="excludeGenreItems" placeholder="Search genres..." :search-fn="searchGenres" />
+                <label for="user-form-username" class="settings-label block">{{ t('adminFeature.userForm.username') }}</label>
+                <input
+                  id="user-form-username"
+                  v-model="username"
+                  type="text"
+                  required
+                  :readonly="isEdit"
+                  class="h-9 w-full rounded-lg border border-input px-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  :class="isEdit ? 'bg-muted text-muted-foreground' : 'bg-background text-foreground'"
+                />
+                <p v-if="isEdit" class="settings-hint">{{ t('adminFeature.userForm.usernameFixedHint') }}</p>
               </div>
             </div>
-          </template>
+
+            <div class="space-y-1.5">
+              <label for="user-form-email" class="settings-label block">
+                {{ t('adminFeature.userForm.email') }}
+                <span v-if="isSharedAccount && !isEdit" class="font-normal text-muted-foreground">{{ t('adminFeature.userForm.optional') }}</span>
+              </label>
+              <input
+                id="user-form-email"
+                v-model="email"
+                type="email"
+                :required="!isEdit && !isSharedAccount"
+                class="h-9 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+              <p class="settings-hint">{{ t('adminFeature.userForm.emailHint') }}</p>
+            </div>
+
+            <UserKindleRecipients
+              v-if="canManageRecipients"
+              v-model="kindleEmail"
+              :user-id="user?.id"
+              :can-send="isSuperuserTarget || selectedPermissionNames.has(Permission.EmailSend)"
+              :invalid="errorKey === 'invalidKindleEmail' || errorKey === 'kindleConflict'"
+            />
+
+            <div v-if="isEdit">
+              <h3 class="settings-group-label">{{ t('adminFeature.userForm.account') }}</h3>
+              <dl class="divide-y divide-border rounded-lg border border-border bg-card">
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5">
+                  <dt id="user-form-status" class="w-24 shrink-0 text-xs text-muted-foreground">{{ t('adminFeature.userForm.status') }}</dt>
+                  <dd class="flex items-center gap-2.5">
+                    <ToggleSwitch v-model="active" aria-labelledby="user-form-status" />
+                    <span class="text-sm text-foreground">{{
+                      active ? t('adminFeature.userForm.active') : t('adminFeature.userForm.suspended')
+                    }}</span>
+                  </dd>
+                  <dd class="settings-hint w-full @lg:ms-auto @lg:mt-0 @lg:w-auto">{{ t('adminFeature.userForm.statusHint') }}</dd>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5">
+                  <dt class="w-24 shrink-0 text-xs text-muted-foreground">{{ t('adminFeature.userForm.signInMethod') }}</dt>
+                  <dd class="text-sm text-foreground">{{ signInMethod }}</dd>
+                </div>
+                <div v-if="createdLabel" class="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5">
+                  <dt class="w-24 shrink-0 text-xs text-muted-foreground">{{ t('adminFeature.userForm.created') }}</dt>
+                  <dd class="text-sm text-foreground">{{ createdLabel }}</dd>
+                </div>
+                <div v-if="lockedUntil" class="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5">
+                  <dt class="w-24 shrink-0 text-xs text-muted-foreground">{{ t('adminFeature.usersPage.lockedBadge') }}</dt>
+                  <dd class="text-sm text-foreground">{{ t('adminFeature.userForm.lockedUntil', { time: formatDateTime(lockedUntil) }) }}</dd>
+                  <dd class="settings-hint w-full @lg:ms-auto @lg:mt-0 @lg:w-auto">{{ t('adminFeature.userForm.lockedHint') }}</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div v-else-if="isSharedAccount" class="flex gap-3 rounded-lg border border-border bg-card px-3 py-2.5">
+              <ShieldCheck :size="16" class="mt-0.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <p class="settings-hint">{{ t('adminFeature.userForm.sharedAccountManageHint') }}</p>
+            </div>
+
+            <div v-if="isEdit && canDelete">
+              <h3 class="settings-group-label">{{ t('adminFeature.userForm.dangerZone') }}</h3>
+              <div class="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-card px-3 py-2.5">
+                <div class="min-w-0 flex-1">
+                  <p class="text-sm font-medium text-foreground">{{ t('adminFeature.usersPage.deleteUserAction') }}</p>
+                  <p class="settings-hint">{{ t('adminFeature.userForm.deleteUserHint') }}</p>
+                </div>
+                <Button variant="destructive-outline" size="sm" type="button" @click="handleDelete">{{ t('common.delete') }}</Button>
+              </div>
+            </div>
+          </section>
+
+          <section v-else-if="activeSection === 'libraries'" class="space-y-3">
+            <div class="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+              <div class="min-w-0">
+                <h3 class="settings-label">{{ t('adminFeature.userForm.libraryAccess') }}</h3>
+                <p class="settings-hint">{{ t('adminFeature.userForm.libraryAccessHint') }}</p>
+              </div>
+              <Button v-if="libraries.length > 0" variant="outline" size="sm" type="button" class="shrink-0" @click="toggleAllLibraries">
+                {{ allLibrariesSelected ? t('adminFeature.userForm.clearAll') : t('adminFeature.userForm.selectAll') }}
+              </Button>
+            </div>
+
+            <p
+              v-if="libraries.length === 0"
+              class="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground"
+            >
+              {{ t('adminFeature.usersPage.defaultLibraryAccess.noLibraries') }}
+            </p>
+            <template v-else>
+              <div class="grid gap-2 @lg:grid-cols-2">
+                <label
+                  v-for="library in libraries"
+                  :key="library.id"
+                  class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2 transition-colors hover:bg-muted focus-within:ring-2 focus-within:ring-ring"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="selectedLibraryIds.has(library.id)"
+                    class="size-4 shrink-0 rounded-xs border-input accent-primary"
+                    @change="toggleLibrary(library.id)"
+                  />
+                  <span class="min-w-0 flex-1 truncate text-sm text-foreground">{{ library.name }}</span>
+                  <span v-if="library.bookCount !== undefined" class="shrink-0 text-xs tabular-nums text-muted-foreground">
+                    {{ t('adminFeature.userForm.libraryBookCount', { count: library.bookCount }) }}
+                  </span>
+                </label>
+              </div>
+              <p v-if="selectedLibraryIds.size === 0" class="flex items-center gap-2 text-xs text-[var(--pill-warning)]">
+                <TriangleAlert :size="14" aria-hidden="true" />
+                {{ t('adminFeature.userForm.noLibrariesSelected') }}
+              </p>
+              <p v-else-if="libraryReach" class="settings-hint">{{ t('adminFeature.userForm.libraryReach', libraryReach) }}</p>
+            </template>
+          </section>
+
+          <section v-else-if="activeSection === 'permissions'" class="space-y-5">
+            <section
+              v-if="isEdit && canManageSuperuser"
+              aria-labelledby="superuser-access-heading"
+              class="rounded-lg border border-border bg-muted p-4"
+            >
+              <div class="flex items-start gap-3">
+                <div class="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary/10">
+                  <ShieldCheck :size="18" class="text-primary" aria-hidden="true" />
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h3 id="superuser-access-heading" class="text-sm font-semibold text-foreground">
+                      {{ t('adminFeature.userForm.superuserAccess.title') }}
+                    </h3>
+                    <Badge variant="secondary">
+                      {{
+                        isSuperuserTarget ? t('adminFeature.userForm.superuserAccess.enabled') : t('adminFeature.userForm.superuserAccess.disabled')
+                      }}
+                    </Badge>
+                  </div>
+                  <p class="mt-1 text-xs leading-5 text-muted-foreground">
+                    {{
+                      isOwnAccount
+                        ? t('adminFeature.userForm.superuserAccess.selfHint')
+                        : isSharedAccount
+                          ? t('adminFeature.userForm.superuserAccess.sharedHint')
+                          : isSuperuserTarget
+                            ? t('adminFeature.userForm.superuserAccess.enabledHint')
+                            : t('adminFeature.userForm.superuserAccess.disabledHint')
+                    }}
+                  </p>
+                  <Button
+                    v-if="canChangeSuperuser"
+                    :variant="isSuperuserTarget ? 'destructive' : 'outline'"
+                    size="sm"
+                    type="button"
+                    class="mt-3"
+                    @click="requestSuperuserChange"
+                  >
+                    {{ isSuperuserTarget ? t('adminFeature.userForm.superuserAccess.demote') : t('adminFeature.userForm.superuserAccess.promote') }}
+                  </Button>
+                </div>
+              </div>
+            </section>
+
+            <UserPermissionsSection
+              :selected="selectedPermissionNames"
+              :granted="grantedCount"
+              :total="totalPermissions"
+              :notes="permissionNotes"
+              @toggle="togglePermission"
+              @preset="applyPreset"
+            />
+          </section>
+
+          <UserRestrictionsSection
+            v-else-if="activeSection === 'restrictions'"
+            v-model:include-tags="includeTagItems"
+            v-model:exclude-tags="excludeTagItems"
+            v-model:include-genres="includeGenreItems"
+            v-model:exclude-genres="excludeGenreItems"
+            v-model:see-own-requested-books="seeOwnRequestedBooks"
+            :is-edit="isEdit"
+            :is-superuser-target="isSuperuserTarget"
+            :selected="selectedPermissionNames"
+            :content-filters-enabled="contentFiltersEnabled"
+            @toggle="togglePermission"
+            @update:content-filters-enabled="setContentFiltersEnabled"
+          />
+
+          <section v-else-if="activeSection === 'apiKeys' && showApiKeys && user?.id" class="space-y-4">
+            <div>
+              <h3 class="settings-label">{{ t('apiKeys.admin.title') }}</h3>
+              <p class="settings-hint">{{ t('apiKeys.admin.hint') }}</p>
+            </div>
+            <ApiKeyManager
+              :owner-id="user.id"
+              :owner-is-superuser="user.isSuperuser === true"
+              :owner-permissions="user.permissions ?? []"
+              :libraries="apiKeyOwnerLibraries"
+            />
+          </section>
         </div>
-
-        <div v-if="error" class="text-sm text-destructive">{{ error }}</div>
-      </form>
-
-      <div class="border-t border-border px-6 py-4 flex gap-3 justify-end mt-auto bg-card">
-        <button
-          @click="emit('close')"
-          type="button"
-          class="rounded-md border border-border px-4 py-2 settings-label hover:bg-muted transition-colors"
-        >
-          Cancel
-        </button>
-        <button
-          @click="handleSubmit"
-          type="button"
-          :disabled="loading"
-          class="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition-colors"
-        >
-          {{ loading ? 'Saving...' : 'Save' }}
-        </button>
       </div>
-    </div>
-  </div>
+
+      <footer class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-border px-4 py-3 sm:px-5">
+        <p v-if="errorMessage" id="user-form-error" role="alert" class="min-w-0 flex-1 basis-full text-sm text-destructive md:basis-auto">
+          {{ errorMessage }}
+        </p>
+        <p v-else-if="changeCount > 0" class="flex min-w-0 flex-1 basis-full items-center gap-2 text-xs text-[var(--pill-warning)] md:basis-auto">
+          <TriangleAlert :size="14" class="shrink-0" aria-hidden="true" />
+          <span class="truncate">{{ t('adminFeature.userForm.unsavedChanges', { count: changeCount }) }}</span>
+        </p>
+        <span v-else class="hidden flex-1 md:block" />
+        <div class="flex w-full gap-2 md:ms-auto md:w-auto">
+          <Button variant="outline" size="sm" type="button" class="flex-1 md:flex-none" @click="handleClose">{{ t('common.cancel') }}</Button>
+          <Button size="sm" type="button" class="flex-1 md:flex-none" :disabled="loading" @click="handleSubmit">
+            {{ loading ? t('adminFeature.userForm.saving') : t('common.save') }}
+          </Button>
+        </div>
+      </footer>
+    </SheetContent>
+  </Sheet>
 </template>

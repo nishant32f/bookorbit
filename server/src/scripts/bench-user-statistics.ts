@@ -1,6 +1,8 @@
 import { JwtService } from '@nestjs/jwt';
 import { Client } from 'pg';
 
+import { createPostgresClientConfig } from '../db/postgres-connection-config';
+
 type BenchCase = {
   name: string;
   path: string;
@@ -23,21 +25,20 @@ const REQUEST_DELAY_MS = Number.parseInt(process.env.BENCH_REQUEST_DELAY_MS ?? '
 const MAX_429_RETRIES = Number.parseInt(process.env.BENCH_MAX_429_RETRIES ?? '2', 10);
 const OUTPUT_PATH = process.env.BENCH_OUTPUT_PATH ?? '';
 const BENCH_BASE_URL = process.env.BENCH_BASE_URL;
-const CANDIDATE_BASE_URLS = ['http://localhost:3010', 'http://localhost:3000'];
+const CANDIDATE_BASE_URLS = ['http://localhost:6262', 'http://localhost:3010', 'http://localhost:3000'];
 
 const CASES: BenchCase[] = [
   { name: 'summary', path: '/api/v1/user-statistics/summary' },
-  { name: 'heatmap-30d', path: '/api/v1/user-statistics/reading-heatmap?days=30' },
-  { name: 'heatmap-90d', path: '/api/v1/user-statistics/reading-heatmap?days=90' },
-  { name: 'heatmap-365d', path: '/api/v1/user-statistics/reading-heatmap?days=365' },
-  { name: 'peak-hours-365d', path: '/api/v1/user-statistics/peak-hours?days=365' },
-  { name: 'favorite-days-365d', path: '/api/v1/user-statistics/favorite-days?days=365' },
-  { name: 'completion-timeline-365d', path: '/api/v1/user-statistics/completion-timeline?days=365' },
-  { name: 'completion-timeline-1825d', path: '/api/v1/user-statistics/completion-timeline?days=1825' },
-  { name: 'goal-trajectory-365d', path: '/api/v1/user-statistics/goal-trajectory?days=365&goalBooks=12' },
-  { name: 'progress-funnel-365d', path: '/api/v1/user-statistics/progress-funnel?days=365' },
-  { name: 'completion-latency-365d', path: '/api/v1/user-statistics/completion-latency?days=365' },
-  { name: 'completion-latency-1825d', path: '/api/v1/user-statistics/completion-latency?days=1825' },
+  { name: 'reading-year', path: '/api/v1/user-statistics/reading-year' },
+  { name: 'reading-year-rolling', path: '/api/v1/user-statistics/reading-year?period=last-12-months' },
+  { name: 'reading-calendar', path: '/api/v1/user-statistics/reading-calendar' },
+  { name: 'reading-rhythm', path: '/api/v1/user-statistics/reading-rhythm' },
+  { name: 'nightstand', path: '/api/v1/user-statistics/nightstand' },
+  { name: 'finished-books', path: '/api/v1/user-statistics/finished-books' },
+  { name: 'genre-hours', path: '/api/v1/user-statistics/genre-hours' },
+  { name: 'where-you-stop', path: '/api/v1/user-statistics/where-you-stop' },
+  { name: 'where-you-stop-books', path: '/api/v1/user-statistics/where-you-stop/books?stage=before-25' },
+  { name: 'session-length', path: '/api/v1/user-statistics/session-length' },
 ];
 
 function percentile(sorted: number[], p: number): number {
@@ -77,7 +78,7 @@ async function resolveBaseUrl(): Promise<string> {
     if (await isHealthy(candidate)) return candidate;
   }
 
-  throw new Error('Could not detect a running API base URL. Set BENCH_BASE_URL (for example: http://localhost:3000).');
+  throw new Error('Could not detect a running API base URL. Set BENCH_BASE_URL (for example: http://localhost:6262).');
 }
 
 async function getBenchUser(): Promise<{ id: number; tokenVersion: number }> {
@@ -90,7 +91,7 @@ async function getBenchUser(): Promise<{ id: number; tokenVersion: number }> {
 
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required (or BENCH_USER_ID/BENCH_USER_VER).');
 
-  const client = new Client({ connectionString: process.env.DATABASE_URL });
+  const client = new Client(createPostgresClientConfig(process.env.DATABASE_URL));
   await client.connect();
   try {
     const result = await client.query<{ id: number; token_version: number }>(

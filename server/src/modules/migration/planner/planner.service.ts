@@ -17,7 +17,7 @@ import type {
   UserMapping,
 } from './planner.types';
 
-const MATCHING_PRIORITY = ['isbn', 'file_hash', 'path_mapping', 'title_author'] as const;
+const MATCHING_PRIORITY = ['isbn', 'asin', 'file_hash', 'path_mapping', 'title_author'] as const;
 
 @Injectable()
 export class MigrationPlannerService {
@@ -44,7 +44,11 @@ export class MigrationPlannerService {
     const { executableMatches, duplicateBookMatches } = splitDuplicateMatches(matches, sourceBooksById);
 
     const matchedBookIds = new Set(executableMatches.map((entry) => entry.sourceBookId));
-    const mappedUsers = new Map(userMappings.map((entry) => [entry.sourceUserId, entry.targetUserId]));
+    const mappedUsers = new Map(
+      userMappings
+        .filter((entry): entry is UserMapping & { targetUserId: number } => entry.targetUserId !== null)
+        .map((entry) => [entry.sourceUserId, entry.targetUserId]),
+    );
 
     const userPreview = buildUserPreview(sourceData, mappedUsers, matchedBookIds);
 
@@ -126,8 +130,10 @@ function parseUserMappings(raw: unknown): UserMapping[] {
     if (!item || typeof item !== 'object') continue;
 
     const sourceUserId = asString((item as Record<string, unknown>).sourceUserId ?? (item as Record<string, unknown>).source_user_id);
-    const targetUserId = asNumber((item as Record<string, unknown>).targetUserId ?? (item as Record<string, unknown>).target_user_id);
-    if (!sourceUserId || !targetUserId) continue;
+    const record = item as Record<string, unknown>;
+    const rawTargetUserId = 'targetUserId' in record ? record.targetUserId : record.target_user_id;
+    const targetUserId = asNumber(rawTargetUserId);
+    if (!sourceUserId || (rawTargetUserId !== null && !targetUserId)) continue;
 
     out.push({ sourceUserId, targetUserId });
   }
@@ -154,10 +160,20 @@ function parsePathMappings(raw: unknown): PathMapping[] {
 
 export function buildUserPreview(sourceData: SourceExportData, mappedUsers: Map<string, number>, matchedBookIds: Set<string>): PlannedUserPreview[] {
   const usersById = new Map(sourceData.users.map((user) => [user.sourceUserId, user]));
-  const countsBySourceUser = new Map<string, { statuses: number; fileProgress: number; bookmarks: number; annotations: number; shelves: number }>();
+  const countsBySourceUser = new Map<
+    string,
+    { statuses: number; fileProgress: number; readingSessions: number; bookmarks: number; annotations: number; shelves: number }
+  >();
 
-  const increment = (sourceUserId: string, key: 'statuses' | 'fileProgress' | 'bookmarks' | 'annotations' | 'shelves') => {
-    const current = countsBySourceUser.get(sourceUserId) ?? { statuses: 0, fileProgress: 0, bookmarks: 0, annotations: 0, shelves: 0 };
+  const increment = (sourceUserId: string, key: 'statuses' | 'fileProgress' | 'readingSessions' | 'bookmarks' | 'annotations' | 'shelves') => {
+    const current = countsBySourceUser.get(sourceUserId) ?? {
+      statuses: 0,
+      fileProgress: 0,
+      readingSessions: 0,
+      bookmarks: 0,
+      annotations: 0,
+      shelves: 0,
+    };
     current[key] += 1;
     countsBySourceUser.set(sourceUserId, current);
   };
@@ -167,6 +183,9 @@ export function buildUserPreview(sourceData: SourceExportData, mappedUsers: Map<
   }
   for (const row of sourceData.userFileProgress) {
     if (mappedUsers.has(row.sourceUserId) && matchedBookIds.has(row.sourceBookId)) increment(row.sourceUserId, 'fileProgress');
+  }
+  for (const row of sourceData.readingSessions ?? []) {
+    if (mappedUsers.has(row.sourceUserId) && matchedBookIds.has(row.sourceBookId)) increment(row.sourceUserId, 'readingSessions');
   }
   for (const row of sourceData.bookmarks) {
     if (mappedUsers.has(row.sourceUserId) && matchedBookIds.has(row.sourceBookId)) increment(row.sourceUserId, 'bookmarks');
@@ -187,7 +206,14 @@ export function buildUserPreview(sourceData: SourceExportData, mappedUsers: Map<
 
   return [...mappedUsers.entries()].map(([sourceUserId, targetUserId]) => {
     const sourceUser = usersById.get(sourceUserId);
-    const counts = countsBySourceUser.get(sourceUserId) ?? { statuses: 0, fileProgress: 0, bookmarks: 0, annotations: 0, shelves: 0 };
+    const counts = countsBySourceUser.get(sourceUserId) ?? {
+      statuses: 0,
+      fileProgress: 0,
+      readingSessions: 0,
+      bookmarks: 0,
+      annotations: 0,
+      shelves: 0,
+    };
     return {
       sourceUserId,
       targetUserId,

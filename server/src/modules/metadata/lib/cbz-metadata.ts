@@ -1,13 +1,13 @@
 import { readFile } from 'fs/promises';
 import { XMLParser } from 'fast-xml-parser';
-import { inflateRawSync } from 'zlib';
 import { createExtractorFromData, UnrarError } from 'node-unrar-js';
+import { parseSeriesIndex } from '@bookorbit/types';
+import { extractCbzZipEntry, isSupportedCbzZipCompression, readCbzZipIndex } from '../../../common/cbz-zip-reader';
 import { getSevenZip } from '../../../common/sevenzip';
+import { identifyComicInfoLink, splitComicInfoWeb, type ComicInfoLinkProviderKey } from '../../../common/utils/comic-info-web.utils';
+import { parsePublishedDateKey, parsePublishedYear } from '../../../common/utils/published-date.utils';
+import { normalizeSeriesTotalBooks } from '../../../common/utils/series-total-books.utils';
 import { cleanupSevenZipArtifacts, createSevenZipTempId, type SevenZipInstance } from './sevenzip-vfs';
-
-// ── ZIP binary constants ──────────────────────────────────────────────────────
-
-const EOCD_SIG = 0x06054b50; // end of central directory
 
 export interface ParsedCbzComicMetadata {
   issueNumber: string | null;
@@ -27,10 +27,15 @@ export interface ParsedCbzMetadata {
   title: string | null;
   subtitle: string | null;
   seriesName: string | null;
-  seriesIndex: number | null;
+  seriesIndex: string | null;
+  /** Total books the tagger recorded for the series, from ComicInfo Count or ComicBookInfo numberOfIssues. */
+  seriesTotalBooks: number | null;
   description: string | null;
   publisher: string | null;
+  publishedDate: string | null;
   publishedYear: number | null;
+  /** Only when the year and month are known and the day is not. */
+  publishedMonth: number | null;
   language: string | null;
   pageCount: number | null;
   rating: number | null;
@@ -43,91 +48,29 @@ export interface ParsedCbzMetadata {
   goodreadsId: string | null;
   amazonId: string | null;
   hardcoverId: string | null;
+  hardcoverEditionId: string | null;
   openLibraryId: string | null;
   ranobedbId: string | null;
+  koboId: string | null;
+  comicvineId: string | null;
+  lubimyczytacId: string | null;
+  aladinId: string | null;
   itunesId: string | null;
   comicMetadata: ParsedCbzComicMetadata | null;
 }
 
-// ── ZIP helpers ───────────────────────────────────────────────────────────────
-
-function findEocd(buf: Buffer): { offset: number; cdOffset: number; cdSize: number; comment: string | null } | null {
-  const searchFrom = Math.max(0, buf.length - 65557);
-  for (let i = buf.length - 22; i >= searchFrom; i--) {
-    if (buf.readUInt32LE(i) !== EOCD_SIG) continue;
-
-    const commentLen = buf.readUInt16LE(i + 20);
-    const eocdEnd = i + 22 + commentLen;
-    if (eocdEnd !== buf.length) continue;
-
-    const cdSize = buf.readUInt32LE(i + 12);
-    const cdOffset = buf.readUInt32LE(i + 16);
-    const comment = commentLen > 0 ? buf.subarray(i + 22, eocdEnd).toString('utf-8') : null;
-
-    return { offset: i, cdOffset, cdSize, comment };
-  }
-
-  return null;
-}
-
-function isZipBoundsValid(start: number, length: number, totalSize: number): boolean {
-  return start >= 0 && length >= 0 && start + length <= totalSize;
-}
-
-/** Extract a file by name from a ZIP buffer using central directory metadata. */
-function extractZipFile(buf: Buffer, targetName: string): Buffer | null {
-  const eocd = findEocd(buf);
-  if (!eocd) return null;
-
-  const cdStart = eocd.cdOffset;
-  const cdEnd = cdStart + eocd.cdSize;
-  if (!isZipBoundsValid(cdStart, eocd.cdSize, buf.length)) return null;
-
-  let pos = cdStart;
-  while (pos + 46 <= cdEnd) {
-    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
-
-    const compression = buf.readUInt16LE(pos + 10);
-    const compressedSize = buf.readUInt32LE(pos + 20);
-    const fileNameLen = buf.readUInt16LE(pos + 28);
-    const extraLen = buf.readUInt16LE(pos + 30);
-    const commentLen = buf.readUInt16LE(pos + 32);
-    const localHeaderOffset = buf.readUInt32LE(pos + 42);
-
-    if (!isZipBoundsValid(pos + 46, fileNameLen, buf.length)) return null;
-    const fileName = buf.subarray(pos + 46, pos + 46 + fileNameLen).toString('utf-8');
-
-    if (fileName.toLowerCase() === targetName.toLowerCase()) {
-      if (!isZipBoundsValid(localHeaderOffset, 30, buf.length)) return null;
-      if (buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) return null;
-
-      const lfhFileNameLen = buf.readUInt16LE(localHeaderOffset + 26);
-      const lfhExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
-      const dataStart = localHeaderOffset + 30 + lfhFileNameLen + lfhExtraLen;
-      if (!isZipBoundsValid(dataStart, compressedSize, buf.length)) return null;
-
-      const compressed = buf.subarray(dataStart, dataStart + compressedSize);
-      if (compression === 0) return compressed;
-      if (compression === 8) return inflateRawSync(compressed);
-      return null;
-    }
-
-    pos += 46 + fileNameLen + extraLen + commentLen;
-  }
-
-  return null;
-}
-
-/** Extract the ZIP comment from the End of Central Directory record. */
-function readZipComment(buf: Buffer): string | null {
-  const eocd = findEocd(buf);
-  if (!eocd) return null;
-  return eocd.comment;
+function monthOrNull(year: number | null, month: number | null): number | null {
+  return year !== null && month !== null && Number.isInteger(month) && month >= 1 && month <= 12 ? month : null;
 }
 
 // ── Parsers ───────────────────────────────────────────────────────────────────
 
-const xmlParser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
+const xmlParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  parseTagValue: false,
+  htmlEntities: true,
+});
 
 function splitDelimited(value: string | null | undefined): string[] {
   if (!value) return [];
@@ -153,35 +96,27 @@ function parseProjectxManagedNotes(notes: string | null): Map<string, string> {
   return fields;
 }
 
-function parseProviderIdsFromWebUrl(
-  webUrl: string | null,
-): Partial<Record<'goodreadsId' | 'amazonId' | 'hardcoverId' | 'googleBooksId' | 'openLibraryId', string>> {
-  if (!webUrl) return {};
+function parseProviderIdsFromWeb(web: string | null): Partial<Record<ComicInfoLinkProviderKey, string>> {
+  const ids: Partial<Record<ComicInfoLinkProviderKey, string>> = {};
+  for (const link of splitComicInfoWeb(web)) {
+    const provider = identifyComicInfoLink(link);
+    if (provider) ids[provider.key] ??= provider.id;
+  }
+  return ids;
+}
 
-  if (webUrl.startsWith('https://www.goodreads.com/book/show/')) {
-    return { goodreadsId: webUrl.slice('https://www.goodreads.com/book/show/'.length) || '' };
-  }
-  if (webUrl.startsWith('https://www.amazon.com/dp/')) {
-    return { amazonId: webUrl.slice('https://www.amazon.com/dp/'.length) || '' };
-  }
-  if (webUrl.startsWith('https://hardcover.app/books/')) {
-    return { hardcoverId: webUrl.slice('https://hardcover.app/books/'.length) || '' };
-  }
-  if (webUrl.startsWith('https://books.google.com/books?id=')) {
-    return { googleBooksId: webUrl.slice('https://books.google.com/books?id='.length) || '' };
-  }
-  if (webUrl.startsWith('https://openlibrary.org/works/')) {
-    return { openLibraryId: webUrl.slice('https://openlibrary.org/works/'.length) || '' };
-  }
-
-  return {};
+function parseComicVineIdFromNotes(notes: string | null): string | null {
+  if (!notes) return null;
+  // ComicTagger writes "using info from <source> on <date>. [Issue ID 140529]" for every metadata
+  // source it supports, so the id only belongs to Comic Vine when that source names it.
+  return /using info from Comic\s*Vine\b[^[]*\[Issue ID (\d+)\]/i.exec(notes)?.[1] ?? null;
 }
 
 function parseCbxRating(value: string | null): number | null {
   if (!value) return null;
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return null;
-  return Math.min(10, Math.max(0, parsed * 2));
+  return Math.min(5, Math.max(0, parsed));
 }
 
 function parseIsbn13(value: string | null): string | null {
@@ -208,9 +143,18 @@ function parseComicInfoXml(xmlBuf: Buffer): ParsedCbzMetadata | null {
     };
 
     const writers = splitDelimited(str('Writer'));
-    const year = num('Year');
-    const managedNotes = parseProjectxManagedNotes(str('Notes'));
-    const providerIdsFromWeb = parseProviderIdsFromWebUrl(str('Web'));
+    const rawYear = num('Year');
+    const year = rawYear !== null ? (parsePublishedYear(Math.floor(rawYear)) ?? null) : null;
+    const month = num('Month');
+    const day = num('Day');
+    const publishedDate =
+      year !== null && month !== null && day !== null
+        ? (parsePublishedDateKey(`${year}-${String(Math.floor(month)).padStart(2, '0')}-${String(Math.floor(day)).padStart(2, '0')}`) ?? null)
+        : null;
+    const notesText = str('Notes');
+    const managedNotes = parseProjectxManagedNotes(notesText);
+    const providerIdsFromWeb = parseProviderIdsFromWeb(str('Web'));
+    const comicvineId = managedNotes.get('comicvineId') ?? providerIdsFromWeb.comicvineId ?? parseComicVineIdFromNotes(notesText) ?? null;
 
     const genres = splitDelimited(str('Genre'));
     const tags = splitDelimited(str('Tags'));
@@ -244,10 +188,13 @@ function parseComicInfoXml(xmlBuf: Buffer): ParsedCbzMetadata | null {
       title: str('Title'),
       subtitle: managedNotes.get('subtitle') ?? null,
       seriesName: str('Series'),
-      seriesIndex: num('Number'),
+      seriesIndex: parseSeriesIndex(str('Number')),
+      seriesTotalBooks: normalizeSeriesTotalBooks(num('Count')) ?? null,
       description: str('Summary') ?? str('Description'),
       publisher: str('Publisher'),
-      publishedYear: year != null ? Math.floor(year) : null,
+      publishedDate,
+      publishedYear: year,
+      publishedMonth: publishedDate ? null : monthOrNull(year, month),
       language: str('LanguageISO'),
       pageCount: num('PageCount'),
       rating: parseCbxRating(str('CommunityRating')),
@@ -260,8 +207,13 @@ function parseComicInfoXml(xmlBuf: Buffer): ParsedCbzMetadata | null {
       goodreadsId: managedNotes.get('goodreadsId') ?? providerIdsFromWeb.goodreadsId ?? null,
       amazonId: managedNotes.get('amazonId') ?? providerIdsFromWeb.amazonId ?? null,
       hardcoverId: managedNotes.get('hardcoverId') ?? providerIdsFromWeb.hardcoverId ?? null,
+      hardcoverEditionId: managedNotes.get('hardcoverEditionId') ?? null,
       openLibraryId: managedNotes.get('openLibraryId') ?? providerIdsFromWeb.openLibraryId ?? null,
       ranobedbId: managedNotes.get('ranobedbId') ?? null,
+      koboId: managedNotes.get('koboId') ?? providerIdsFromWeb.koboId ?? null,
+      comicvineId,
+      lubimyczytacId: managedNotes.get('lubimyczytacId') ?? null,
+      aladinId: managedNotes.get('aladinId') ?? null,
       itunesId: null,
       comicMetadata: hasComicFields
         ? {
@@ -294,30 +246,48 @@ function parseComicBookInfoJson(comment: string): ParsedCbzMetadata | null {
       .filter((c) => c.role === 'Writer')
       .map((c) => ({ name: c.person, sortName: null }));
 
+    const genres = [...new Set(splitDelimited(typeof cbi['genre'] === 'string' ? cbi['genre'] : null))];
     const tags = ((cbi['tags'] as string[]) ?? []).filter(Boolean);
+
+    const publicationYear = parsePublishedYear(cbi['publicationYear']) ?? null;
+    const publicationMonth = Number(cbi['publicationMonth']);
+    const publicationDay = Number(cbi['publicationDay']);
+    const publishedDate =
+      publicationYear !== null && Number.isInteger(publicationMonth) && Number.isInteger(publicationDay)
+        ? (parsePublishedDateKey(`${publicationYear}-${String(publicationMonth).padStart(2, '0')}-${String(publicationDay).padStart(2, '0')}`) ??
+          null)
+        : null;
 
     return {
       title: (cbi['title'] as string) ?? null,
       subtitle: null,
       seriesName: (cbi['series'] as string) ?? null,
-      seriesIndex: cbi['issue'] != null ? (Number.isFinite(Number(cbi['issue'])) ? Number(cbi['issue']) : null) : null,
+      seriesIndex: parseSeriesIndex(cbi['issue']),
+      seriesTotalBooks: normalizeSeriesTotalBooks(cbi['numberOfIssues']) ?? null,
       description: (cbi['comments'] as string) ?? null,
       publisher: (cbi['publisher'] as string) ?? null,
-      publishedYear: (cbi['publicationYear'] as number) ?? null,
+      publishedDate,
+      publishedYear: publicationYear,
+      publishedMonth: publishedDate ? null : monthOrNull(publicationYear, publicationMonth),
       language: null,
       pageCount: null,
       rating: null,
       isbn10: null,
       isbn13: null,
       authors: writers,
-      genres: [],
+      genres,
       tags,
       googleBooksId: null,
       goodreadsId: null,
       amazonId: null,
       hardcoverId: null,
+      hardcoverEditionId: null,
       openLibraryId: null,
       ranobedbId: null,
+      koboId: null,
+      comicvineId: null,
+      lubimyczytacId: null,
+      aladinId: null,
       itunesId: null,
       comicMetadata: null,
     };
@@ -338,17 +308,20 @@ function toArrayBuffer(buf: Buffer): ArrayBuffer {
  */
 export async function extractCbzMetadata(absolutePath: string): Promise<ParsedCbzMetadata | null> {
   try {
-    const buf = await readFile(absolutePath);
+    const index = await readCbzZipIndex(absolutePath);
+    if (!index) return null;
 
-    const comicInfoBuf = extractZipFile(buf, 'ComicInfo.xml');
-    if (comicInfoBuf) {
-      const parsed = parseComicInfoXml(comicInfoBuf);
-      if (parsed) return parsed;
+    const comicInfoEntry = index.entries.find((entry) => entry.name.toLowerCase() === 'comicinfo.xml' && isSupportedCbzZipCompression(entry));
+    if (comicInfoEntry) {
+      const comicInfoBuf = await extractCbzZipEntry(absolutePath, comicInfoEntry);
+      if (comicInfoBuf) {
+        const parsed = parseComicInfoXml(comicInfoBuf);
+        if (parsed) return parsed;
+      }
     }
 
-    const comment = readZipComment(buf);
-    if (comment) {
-      const parsed = parseComicBookInfoJson(comment);
+    if (index.comment) {
+      const parsed = parseComicBookInfoJson(index.comment);
       if (parsed) return parsed;
     }
 

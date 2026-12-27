@@ -1,15 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
-import { defineComponent, h } from 'vue'
+import { mount, RouterLinkStub } from '@vue/test-utils'
+import { defineComponent, h, nextTick } from 'vue'
 
 import BookCarousel, { type CarouselBook } from './BookCarousel.vue'
+import { clearCoverLoadCache } from '@/features/book/lib/cover-load-cache'
 import { useDisplaySettings } from '@/composables/useDisplaySettings'
-
-const mockRouterPush = vi.fn<() => void>()
-
-vi.mock('vue-router', () => ({
-  useRouter: () => ({ push: mockRouterPush }),
-}))
 
 vi.mock('@/features/book/composables/useCoverVersions', () => ({
   useCoverVersions: () => ({
@@ -45,6 +40,7 @@ function makeBook(overrides: Partial<CarouselBook> = {}): CarouselBook {
   return {
     id: 1,
     title: 'Dune',
+    coverAspectRatio: '2/3',
     hasCover: true,
     authors: ['Frank Herbert'],
     seriesIndex: null,
@@ -66,7 +62,7 @@ function mountCarousel(
       showHeader: options.showHeader ?? true,
     },
     global: {
-      stubs: { ChevronLeft: true, ChevronRight: true },
+      stubs: { ChevronLeft: true, ChevronRight: true, RouterLink: RouterLinkStub },
     },
   })
 }
@@ -86,8 +82,8 @@ const { bookSpineOverlay } = useDisplaySettings()
 describe('BookCarousel', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    clearCoverLoadCache()
     bookSpineOverlay.value = 'off'
-    mockRouterPush.mockReset()
   })
 
   afterEach(() => {
@@ -108,27 +104,36 @@ describe('BookCarousel', () => {
   it('uses portrait ratio for loading skeletons', () => {
     const wrapper = mountCarousel([], { loading: true })
     const skeleton = wrapper.find('.animate-shimmer')
-    expect(skeleton.attributes('style')).toContain('aspect-ratio: 2/3')
+    expect(skeleton.attributes('style')).toContain('aspect-ratio: 2 / 3')
   })
 
   it('uses portrait ratio for rendered cards', () => {
     const wrapper = mountCarousel([makeBook()])
     const cover = wrapper.find('.book-cover-surface')
-    expect(cover.attributes('style')).toContain('aspect-ratio: 2/3')
+    expect(cover.attributes('style')).toContain('aspect-ratio: 2 / 3')
   })
 
-  it('uses square ratio for audiobook cards', () => {
-    const wrapper = mountCarousel([makeBook({ isAudiobook: true })])
+  it('keeps audiobook cards portrait when configured portrait', () => {
+    const wrapper = mountCarousel([makeBook({ isAudiobook: true, coverAspectRatio: '2/3' })])
     const cover = wrapper.find('.book-cover-surface')
-    expect(cover.attributes('style')).toContain('aspect-ratio: 1/1')
+    expect(cover.attributes('style')).toContain('aspect-ratio: 2 / 3')
   })
 
-  it('renders audiobook cards wider than non-audiobook cards', () => {
-    const wrapper = mountCarousel([makeBook({ id: 1, isAudiobook: false }), makeBook({ id: 2, isAudiobook: true })])
-    const nonAudioCard = wrapper.find('[data-book-id="1"]')
-    const audioCard = wrapper.find('[data-book-id="2"]')
-    expect(nonAudioCard.classes()).toContain('w-30')
-    expect(audioCard.classes()).toContain('w-38')
+  it('uses square ratio for ebook cards when configured square', () => {
+    const wrapper = mountCarousel([makeBook({ isAudiobook: false, coverAspectRatio: '1/1' })])
+    const cover = wrapper.find('.book-cover-surface')
+    expect(cover.attributes('style')).toContain('aspect-ratio: 1 / 1')
+  })
+
+  it('renders square slots wider than portrait slots regardless of media type', () => {
+    const wrapper = mountCarousel([
+      makeBook({ id: 1, isAudiobook: true, coverAspectRatio: '2/3' }),
+      makeBook({ id: 2, isAudiobook: false, coverAspectRatio: '1/1' }),
+    ])
+    const portraitCard = wrapper.find('[data-book-id="1"]')
+    const squareCard = wrapper.find('[data-book-id="2"]')
+    expect(portraitCard.classes()).toContain('w-30')
+    expect(squareCard.classes()).toContain('w-38')
   })
 
   it('renders an img when book.hasCover is true', () => {
@@ -241,6 +246,7 @@ describe('BookCarousel', () => {
   })
 
   it('renders fitted spine layer only for non-audiobook covers with loaded artwork', async () => {
+    bookSpineOverlay.value = 'strong'
     const wrapper = mountCarousel([
       makeBook({ id: 1, hasCover: true, isAudiobook: false }),
       makeBook({ id: 2, hasCover: true, isAudiobook: true }),
@@ -252,13 +258,13 @@ describe('BookCarousel', () => {
   })
 
   it('shows series index badge when showSeriesIndex is true and seriesIndex is set', () => {
-    const book = makeBook({ seriesIndex: 3 })
+    const book = makeBook({ seriesIndex: '3' })
     const wrapper = mountCarousel([book], { showSeriesIndex: true })
     expect(wrapper.text()).toContain('#3')
   })
 
   it('does not show series index badge when showSeriesIndex is false', () => {
-    const book = makeBook({ seriesIndex: 3 })
+    const book = makeBook({ seriesIndex: '3' })
     const wrapper = mountCarousel([book], { showSeriesIndex: false })
     expect(wrapper.text()).not.toContain('#3')
   })
@@ -274,7 +280,7 @@ describe('BookCarousel', () => {
     const wrapper = mountCarousel(books)
     expect(wrapper.findAll('[data-book-id]').length).toBe(3)
     expect(wrapper.findAll('img').length).toBe(2)
-    expect(wrapper.findAll('[data-testid="placeholder"]').length).toBe(3)
+    expect(wrapper.findAll('[data-testid="placeholder"]').length).toBe(1)
   })
 
   it('uses book id as seed when title is null', () => {
@@ -290,10 +296,9 @@ describe('BookCarousel', () => {
     expect(wrapper.find('[data-book-id="77"]').exists()).toBe(true)
   })
 
-  it('navigates to book detail on card click', async () => {
+  it('links each card to its book detail page', () => {
     const wrapper = mountCarousel([makeBook({ id: 77 })])
-    await wrapper.find('[data-book-id="77"]').trigger('click')
-    expect(mockRouterPush).toHaveBeenCalledWith({ name: 'book-detail', params: { bookId: 77 } })
+    expect(wrapper.findComponent(RouterLinkStub).props('to')).toEqual({ name: 'book-detail', params: { bookId: 77 } })
   })
 
   it('scrolls carousel left and right from header controls', async () => {
@@ -310,15 +315,19 @@ describe('BookCarousel', () => {
     expect(scrollBy).toHaveBeenNthCalledWith(2, { left: 240, behavior: 'smooth' })
   })
 
-  it('auto-scrolls current book into view when currentBookId is provided', async () => {
+  it('centres the open book in the shelf without moving the page', async () => {
     const scrollIntoView = vi.fn<(options?: ScrollIntoViewOptions) => void>()
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
-      value: scrollIntoView,
-      configurable: true,
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: scrollIntoView, configurable: true })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return (this.dataset.bookId ? { left: 900, width: 100 } : { left: 100, width: 600 }) as DOMRect
     })
 
-    mountCarousel([makeBook({ id: 9 }), makeBook({ id: 10 })], { currentBookId: 10 })
-    await Promise.resolve()
-    expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'center', behavior: 'instant', block: 'nearest' })
+    const wrapper = mountCarousel([makeBook({ id: 9 }), makeBook({ id: 10 })], { currentBookId: 10 })
+    await nextTick()
+
+    expect(wrapper.get('.overflow-x-auto').element.scrollLeft).toBe(550)
+    expect(wrapper.get('[data-book-id="10"]').attributes('aria-current')).toBe('page')
+    expect(scrollIntoView).not.toHaveBeenCalled()
+    vi.restoreAllMocks()
   })
 })

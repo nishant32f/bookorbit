@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { toZonedTime } from 'date-fns-tz';
 
 import { AchievementRepository } from '../achievement.repository';
+import type { AchievementCutoff } from '../achievement-cutoff';
 import {
   ACHIEVEMENT_EVENT_BACKFILL,
   ACHIEVEMENT_EVENT_READING_SESSION_SAVED,
@@ -35,7 +36,11 @@ export class MilestonesEvaluator implements IAchievementEvaluator {
     if (ctx.eventName === ACHIEVEMENT_EVENT_BOOK_STATUS_CHANGED) {
       const payload = ctx.payload as unknown as BookStatusChangedPayload;
       if (payload.newStatus === 'read') {
-        await this.evaluateFirstSeries(ctx.userId, payload.bookId, earnedKeys, awards);
+        await this.evaluateFirstSeries(ctx.userId, ctx.cutoff, payload.bookId, earnedKeys, awards);
+        this.evaluateOldFriend(payload, earnedKeys, awards);
+      }
+      if (payload.newStatus === 'abandoned') {
+        this.evaluateDnfSelfAware(payload, earnedKeys, awards);
       }
     }
 
@@ -53,9 +58,10 @@ export class MilestonesEvaluator implements IAchievementEvaluator {
     }
 
     if (ctx.eventName === ACHIEVEMENT_EVENT_BACKFILL) {
-      await this.evaluateBookmarkedBackfill(ctx.userId, earnedKeys, awards);
-      await this.evaluateNewYearReaderBackfill(ctx.userId, earnedKeys, awards);
-      await this.evaluateFirstSeriesBackfill(ctx.userId, earnedKeys, awards);
+      await this.evaluateBookmarkedBackfill(ctx.userId, ctx.cutoff, earnedKeys, awards);
+      await this.evaluateNewYearReaderBackfill(ctx.userId, ctx.cutoff, earnedKeys, awards);
+      await this.evaluateFirstSeriesBackfill(ctx.userId, ctx.cutoff, earnedKeys, awards);
+      await this.evaluateDnfSelfAwareBackfill(ctx.userId, ctx.cutoff, earnedKeys, awards);
       await this.evaluateCategorySweeper(ctx.userId, earnedKeys, awards);
     }
 
@@ -75,7 +81,13 @@ export class MilestonesEvaluator implements IAchievementEvaluator {
     }
   }
 
-  private async evaluateFirstSeries(userId: number, bookId: number, earnedKeys: Set<string>, awards: AchievementAward[]): Promise<void> {
+  private async evaluateFirstSeries(
+    userId: number,
+    cutoff: AchievementCutoff | null,
+    bookId: number,
+    earnedKeys: Set<string>,
+    awards: AchievementAward[],
+  ): Promise<void> {
     if (earnedKeys.has('first_series')) return;
     const seriesName = await this.repo.getBookSeriesName(bookId);
     if (seriesName && seriesName.trim() !== '') {
@@ -92,27 +104,69 @@ export class MilestonesEvaluator implements IAchievementEvaluator {
     }
   }
 
-  private async evaluateBookmarkedBackfill(userId: number, earnedKeys: Set<string>, awards: AchievementAward[]): Promise<void> {
+  private async evaluateBookmarkedBackfill(
+    userId: number,
+    cutoff: AchievementCutoff | null,
+    earnedKeys: Set<string>,
+    awards: AchievementAward[],
+  ): Promise<void> {
     if (earnedKeys.has('bookmarked')) return;
-    const count = await this.repo.countAnnotations(userId);
+    const count = await this.repo.countAnnotations(userId, cutoff);
     if (count >= 1) {
       awards.push({ key: 'bookmarked', context: null });
     }
   }
 
-  private async evaluateNewYearReaderBackfill(userId: number, earnedKeys: Set<string>, awards: AchievementAward[]): Promise<void> {
+  private async evaluateNewYearReaderBackfill(
+    userId: number,
+    cutoff: AchievementCutoff | null,
+    earnedKeys: Set<string>,
+    awards: AchievementAward[],
+  ): Promise<void> {
     if (earnedKeys.has('new_year_reader')) return;
-    const hasSession = await this.repo.hasSessionOnJanFirst(userId);
+    const hasSession = await this.repo.hasSessionOnJanFirst(userId, cutoff);
     if (hasSession) {
       awards.push({ key: 'new_year_reader', context: {} });
     }
   }
 
-  private async evaluateFirstSeriesBackfill(userId: number, earnedKeys: Set<string>, awards: AchievementAward[]): Promise<void> {
+  private async evaluateFirstSeriesBackfill(
+    userId: number,
+    cutoff: AchievementCutoff | null,
+    earnedKeys: Set<string>,
+    awards: AchievementAward[],
+  ): Promise<void> {
     if (earnedKeys.has('first_series')) return;
-    const hasSeriesBook = await this.repo.hasFinishedBookInSeries(userId);
+    const hasSeriesBook = await this.repo.hasFinishedBookInSeries(userId, cutoff);
     if (hasSeriesBook) {
       awards.push({ key: 'first_series', context: {} });
+    }
+  }
+
+  // Awarded when a book that was being re-read is finished again. Re-read history is not stored,
+  // so this is live-only (no backfill branch) and only accrues going forward.
+  private evaluateOldFriend(payload: BookStatusChangedPayload, earnedKeys: Set<string>, awards: AchievementAward[]): void {
+    if (earnedKeys.has('old_friend')) return;
+    if (payload.previousStatus === 'rereading') {
+      awards.push({ key: 'old_friend', context: { bookId: payload.bookId } });
+    }
+  }
+
+  private evaluateDnfSelfAware(payload: BookStatusChangedPayload, earnedKeys: Set<string>, awards: AchievementAward[]): void {
+    if (earnedKeys.has('dnf_self_aware')) return;
+    awards.push({ key: 'dnf_self_aware', context: { bookId: payload.bookId } });
+  }
+
+  private async evaluateDnfSelfAwareBackfill(
+    userId: number,
+    cutoff: AchievementCutoff | null,
+    earnedKeys: Set<string>,
+    awards: AchievementAward[],
+  ): Promise<void> {
+    if (earnedKeys.has('dnf_self_aware')) return;
+    const hasAbandoned = await this.repo.hasAbandonedBook(userId, cutoff);
+    if (hasAbandoned) {
+      awards.push({ key: 'dnf_self_aware', context: null });
     }
   }
 }

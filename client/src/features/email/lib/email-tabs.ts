@@ -1,19 +1,12 @@
-export const EMAIL_TABS = ['providers', 'recipients', 'groups', 'templates', 'preferences', 'history'] as const
+export const EMAIL_TABS = ['recipients', 'servers', 'templates', 'history'] as const
 
 export type EmailTab = (typeof EMAIL_TABS)[number]
 
-export const EMAIL_TAB_LABELS: Record<EmailTab, string> = {
-  providers: 'Providers',
-  recipients: 'Recipients',
-  groups: 'Groups',
-  templates: 'Templates',
-  preferences: 'Preferences',
-  history: 'History',
-}
+/** Tabs the page used to have, so old links still land somewhere sensible. */
+const LEGACY_TABS: Record<string, EmailTab> = { providers: 'servers', groups: 'recipients', preferences: 'recipients' }
 
 export function normalizeEmailTab(value: unknown): EmailTab {
-  if (typeof value === 'string' && EMAIL_TABS.includes(value as EmailTab)) {
-    return value as EmailTab
-  }
-  return 'providers'
+  if (typeof value !== 'string') return 'recipients'
+  if ((EMAIL_TABS as readonly string[]).includes(value)) return value as EmailTab
+  return LEGACY_TABS[value] ?? 'recipients'
 }

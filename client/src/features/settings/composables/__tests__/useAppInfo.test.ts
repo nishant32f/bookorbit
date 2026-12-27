@@ -25,21 +25,22 @@ function makeErrorResponse(status: number): Response {
 describe('useAppInfo', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    const { version, updateAvailable, latestVersion, bookDockPath, isLoading, error } = useAppInfo()
+    const { version, updateAvailable, latestVersion, features, storyGuides, loaded, isLoading, error } = useAppInfo()
     version.value = ''
     updateAvailable.value = null
     latestVersion.value = null
-    bookDockPath.value = ''
+    features.value = []
+    storyGuides.value = null
+    loaded.value = false
     isLoading.value = false
     error.value = null
   })
 
   it('starts in idle state before loadAppInfo is called', () => {
-    const { version, updateAvailable, latestVersion, bookDockPath, isLoading, error } = useAppInfo()
+    const { version, updateAvailable, latestVersion, isLoading, error } = useAppInfo()
     expect(version.value).toBe('')
     expect(updateAvailable.value).toBeNull()
     expect(latestVersion.value).toBeNull()
-    expect(bookDockPath.value).toBe('')
     expect(isLoading.value).toBe(false)
     expect(error.value).toBeNull()
   })
@@ -150,44 +151,76 @@ describe('useAppInfo', () => {
     expect(mockApi).toHaveBeenCalledOnce()
   })
 
-  it('populates bookDockPath from API response', async () => {
+  it('keeps the features the server advertises and whether story guides are built or served', async () => {
     mockApi.mockResolvedValue(
       makeOkResponse({
-        version: 'v1.2.3',
+        version: 'v1.0.0',
         updateAvailable: false,
-        latestVersion: 'v1.2.3',
-        bookDockPath: '/data/book-dock',
+        latestVersion: 'v1.0.0',
+        features: ['story-edits', 'story-guides'],
+        storyGuides: { building: true, served: false },
       }),
     )
 
-    const { bookDockPath, loadAppInfo } = useAppInfo()
+    const { features, storyGuides, supportsFeature, loadAppInfo } = useAppInfo()
     await loadAppInfo()
 
-    expect(bookDockPath.value).toBe('/data/book-dock')
+    expect(features.value).toEqual(['story-edits', 'story-guides'])
+    expect(supportsFeature('story-guides')).toBe(true)
+    expect(supportsFeature('story-guide-fixes')).toBe(false)
+    expect(storyGuides.value).toEqual({ building: true, served: false })
   })
 
-  it('defaults bookDockPath to empty string when field is absent from response', async () => {
-    mockApi.mockResolvedValue(
-      makeOkResponse({
-        version: 'v1.2.3',
-        updateAvailable: false,
-        latestVersion: 'v1.2.3',
-      }),
+  it('reads an older server without features or story guides as offering neither', async () => {
+    mockApi.mockResolvedValue(makeOkResponse({ version: 'v0.9.0', updateAvailable: false, latestVersion: 'v0.9.0' }))
+
+    const { features, storyGuides, supportsFeature, loadAppInfo } = useAppInfo()
+    await loadAppInfo()
+
+    expect(features.value).toEqual([])
+    expect(supportsFeature('story-guides')).toBe(false)
+    expect(storyGuides.value).toBeNull()
+  })
+
+  it('loads once for callers that only need an answer, and again when asked to', async () => {
+    mockApi.mockResolvedValue(makeOkResponse({ version: 'v1.0.0', updateAvailable: false, latestVersion: 'v1.0.0', features: ['story-guides'] }))
+
+    const { ensureAppInfo, loadAppInfo } = useAppInfo()
+    await Promise.all([ensureAppInfo(), ensureAppInfo()])
+    await ensureAppInfo()
+    expect(mockApi).toHaveBeenCalledOnce()
+
+    await loadAppInfo()
+    expect(mockApi).toHaveBeenCalledTimes(2)
+  })
+
+  it('lets a caller that arrives during a load wait for its answer', async () => {
+    let resolveFirst!: (value: Response) => void
+    mockApi.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFirst = resolve
+        }),
     )
 
-    const { bookDockPath, loadAppInfo } = useAppInfo()
-    await loadAppInfo()
+    const { version, loadAppInfo, ensureAppInfo } = useAppInfo()
+    void loadAppInfo()
+    const waiting = ensureAppInfo().then(() => version.value)
+    resolveFirst(makeOkResponse({ version: 'v1.0.0', updateAvailable: false, latestVersion: 'v1.0.0' }))
 
-    expect(bookDockPath.value).toBe('')
+    await expect(waiting).resolves.toBe('v1.0.0')
   })
 
-  it('does not change bookDockPath on API error', async () => {
-    mockApi.mockRejectedValue(new Error('fail'))
+  it('tries again after a failed load', async () => {
+    mockApi
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(makeOkResponse({ version: 'v1.0.0', updateAvailable: false, latestVersion: 'v1.0.0' }))
 
-    const { bookDockPath, loadAppInfo } = useAppInfo()
-    bookDockPath.value = '/data/book-dock'
-    await loadAppInfo()
-
-    expect(bookDockPath.value).toBe('/data/book-dock')
+    const { loaded, ensureAppInfo } = useAppInfo()
+    await ensureAppInfo()
+    expect(loaded.value).toBe(false)
+    await ensureAppInfo()
+    expect(loaded.value).toBe(true)
+    expect(mockApi).toHaveBeenCalledTimes(2)
   })
 })

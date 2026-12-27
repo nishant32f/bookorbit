@@ -33,6 +33,20 @@ describe('MigrationPlannerService', () => {
       userFileProgress: [
         { sourceUserId: 'u1', sourceBookId: 's3', percentage: 10, cfi: null, pageNumber: null, positionSeconds: 5, updatedAt: null },
       ],
+      readingSessions: [
+        {
+          sourceSessionId: 'rs-1',
+          sourceUserId: 'u1',
+          sourceBookId: 's3',
+          bookType: 'EPUB',
+          startedAt: '2024-01-01T00:00:00.000Z',
+          endedAt: '2024-01-01T00:10:00.000Z',
+          durationSeconds: 600,
+          progressDelta: 5,
+          endProgress: 15,
+          createdAt: null,
+        },
+      ],
       bookmarks: [{ sourceUserId: 'u1', sourceBookId: 's3', title: null, cfi: null, positionSeconds: null, createdAt: null }],
       annotations: [
         {
@@ -58,6 +72,7 @@ describe('MigrationPlannerService', () => {
         tags: true,
         userBookStatuses: true,
         readingProgress: true,
+        readingSessions: true,
         bookmarks: true,
         annotations: true,
         shelves: true,
@@ -84,7 +99,7 @@ describe('MigrationPlannerService', () => {
       matchBooks: vi.fn().mockResolvedValue({
         matches: [
           { sourceBookId: 's1', targetBookId: 100, strategy: 'isbn' },
-          { sourceBookId: 's2', targetBookId: 100, strategy: 'path_mapping' },
+          { sourceBookId: 's2', targetBookId: 100, strategy: 'asin' },
           { sourceBookId: 's3', targetBookId: 101, strategy: 'title_author' },
         ],
         unresolved: [{ sourceBookId: 'sx', title: 'Missing', reason: 'unmatched' }],
@@ -107,6 +122,7 @@ describe('MigrationPlannerService', () => {
         userMappings: [
           { sourceUserId: 'u1', targetUserId: 501 },
           { source_user_id: 'u2', target_user_id: 502 },
+          { sourceUserId: 'u3', targetUserId: null },
           { sourceUserId: '', targetUserId: 503 },
         ],
         pathMappings: [
@@ -128,18 +144,21 @@ describe('MigrationPlannerService', () => {
     expect(result.plan.userMappings).toEqual([
       { sourceUserId: 'u1', targetUserId: 501 },
       { sourceUserId: 'u2', targetUserId: 502 },
+      { sourceUserId: 'u3', targetUserId: null },
     ]);
     expect(result.plan.pathMappings).toEqual([
       { sourcePrefix: '/src', targetPrefix: '/library' },
       { sourcePrefix: '/legacy', targetPrefix: '/new-library' },
     ]);
     expect(result.plan.scope).toEqual({ metadata: true, tags: false, readingProgress: true });
+    expect(result.plan.matchingPriority).toEqual(['isbn', 'asin', 'file_hash', 'path_mapping', 'title_author']);
 
     expect(result.execution.matchedBooks).toEqual([{ sourceBookId: 's3', targetBookId: 101, strategy: 'title_author' }]);
     expect(result.execution.duplicateBookMatches).toEqual([
       expect.objectContaining({
         targetBookId: 100,
         sourceBookIds: ['s1', 's2'],
+        strategies: ['isbn', 'asin'],
       }),
     ]);
 
@@ -151,6 +170,7 @@ describe('MigrationPlannerService', () => {
         counts: {
           statuses: 1,
           fileProgress: 1,
+          readingSessions: 1,
           bookmarks: 1,
           annotations: 1,
           shelves: 1,
@@ -163,6 +183,7 @@ describe('MigrationPlannerService', () => {
         counts: {
           statuses: 0,
           fileProgress: 0,
+          readingSessions: 0,
           bookmarks: 0,
           annotations: 0,
           shelves: 0,
@@ -181,6 +202,20 @@ describe('MigrationPlannerService', () => {
         ],
         userFileProgress: [
           { sourceUserId: 'u1', sourceBookId: 'b1', percentage: 100, cfi: null, pageNumber: null, positionSeconds: null, updatedAt: null },
+        ],
+        readingSessions: [
+          {
+            sourceSessionId: 'rs-1',
+            sourceUserId: 'u1',
+            sourceBookId: 'b1',
+            bookType: 'EPUB',
+            startedAt: '2024-01-01T00:00:00.000Z',
+            endedAt: '2024-01-01T00:10:00.000Z',
+            durationSeconds: 600,
+            progressDelta: 5,
+            endProgress: 100,
+            createdAt: null,
+          },
         ],
         bookmarks: [{ sourceUserId: 'u1', sourceBookId: 'b1', title: null, cfi: null, positionSeconds: null, createdAt: null }],
         annotations: [
@@ -212,6 +247,7 @@ describe('MigrationPlannerService', () => {
         counts: {
           statuses: 1,
           fileProgress: 1,
+          readingSessions: 1,
           bookmarks: 1,
           annotations: 1,
           shelves: 1,

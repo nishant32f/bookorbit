@@ -13,6 +13,9 @@ function createInsertChain() {
 function createDb() {
   const insertChain = createInsertChain();
   const txInsertChain = createInsertChain();
+  const txUpdateChain = { set: vi.fn().mockReturnThis(), where: vi.fn().mockResolvedValue(undefined) };
+  /** Rows answered by the "does a book hold this provider's id" probe. */
+  const storedIdRows = vi.fn().mockResolvedValue([]);
 
   const tx = {
     execute: vi.fn().mockResolvedValue(undefined),
@@ -22,6 +25,7 @@ function createDb() {
       },
     },
     insert: vi.fn().mockReturnValue(txInsertChain),
+    update: vi.fn().mockReturnValue(txUpdateChain),
   };
 
   return {
@@ -31,10 +35,13 @@ function createDb() {
       },
     },
     insert: vi.fn().mockReturnValue(insertChain),
+    select: vi.fn(() => ({ from: () => ({ where: () => ({ limit: storedIdRows }) }) })),
     transaction: vi.fn((cb) => Promise.resolve(cb(tx))),
     __insertChain: insertChain,
     __tx: tx,
     __txInsertChain: txInsertChain,
+    __txUpdateChain: txUpdateChain,
+    __storedIdRows: storedIdRows,
   };
 }
 
@@ -71,8 +78,10 @@ describe('ProviderConfigService', () => {
       itunes: { enabled: true, coverResolution: 'high' },
       audible: { enabled: false, domain: 'com' },
       audnexus: { enabled: false },
+      librofm: { enabled: false },
       comicvine: { enabled: false, apiKey: '' },
       ranobedb: { enabled: false },
+      kobo: { enabled: false, country: 'us', language: 'en' },
     });
   });
 
@@ -87,6 +96,16 @@ describe('ProviderConfigService', () => {
 
     expect(second.google.enabled).toBe(false);
     expect(second.amazon.domain).toBe('amazon.com');
+  });
+
+  it('returns only the normalized Amazon domain for provider links', async () => {
+    db.query.appSettings.findFirst.mockResolvedValue({
+      value: JSON.stringify({
+        amazon: { enabled: true, domain: 'amazon.de', cookie: 'private-session-cookie' },
+      }),
+    });
+
+    await expect(service.getLinkSettings()).resolves.toEqual({ amazonDomain: 'amazon.de' });
   });
 
   it('merges stored partial config with defaults', async () => {
@@ -352,8 +371,10 @@ describe('ProviderConfigService', () => {
       itunes: { enabled: true, coverResolution: 'high' },
       audible: { enabled: false, domain: 'com' },
       audnexus: { enabled: false },
+      librofm: { enabled: false },
       comicvine: { enabled: false, apiKey: '' },
       ranobedb: { enabled: false },
+      kobo: { enabled: false, country: 'us', language: 'en' },
     });
 
     expect(statuses.map((s) => s.key)).toEqual([
@@ -365,9 +386,24 @@ describe('ProviderConfigService', () => {
       MetadataProviderKey.ITUNES,
       MetadataProviderKey.AUDIBLE,
       MetadataProviderKey.AUDNEXUS,
+      MetadataProviderKey.LIBROFM,
       MetadataProviderKey.COMICVINE,
       MetadataProviderKey.RANOBEDB,
+      MetadataProviderKey.KOBO,
+      MetadataProviderKey.LUBIMYCZYTAC,
+      MetadataProviderKey.ALADIN,
     ]);
+    expect(statuses.find((s) => s.key === MetadataProviderKey.LUBIMYCZYTAC)).toMatchObject({
+      source: 'external',
+      enabled: false,
+      movedOut: { image: 'ghcr.io/bookorbit/lubimyczytac-provider', inUse: false },
+    });
+    // Aladin closed its API, so there is no image to point at.
+    expect(statuses.find((s) => s.key === MetadataProviderKey.ALADIN)).toMatchObject({
+      enabled: false,
+      hint: 'Aladin closed the service BookOrbit used.',
+      movedOut: { image: null, inUse: false },
+    });
     expect(statuses.find((s) => s.key === MetadataProviderKey.GOOGLE)?.configured).toBe(false);
     expect(statuses.find((s) => s.key === MetadataProviderKey.GOOGLE)?.hint).toContain('API key required');
     expect(statuses.find((s) => s.key === MetadataProviderKey.AMAZON)?.hint).toContain('Cookie recommended');
@@ -376,6 +412,64 @@ describe('ProviderConfigService', () => {
     expect(statuses.find((s) => s.key === MetadataProviderKey.COMICVINE)?.configured).toBe(false);
     expect(statuses.find((s) => s.key === MetadataProviderKey.COMICVINE)?.hint).toContain('API key required');
     expect(statuses.find((s) => s.key === MetadataProviderKey.GOODREADS)?.enabled).toBe(false);
+  });
+
+  it('says a moved-out source is in use when a field rule names it or a book holds its id', async () => {
+    const preferences = { providersNamedInRules: vi.fn().mockResolvedValue(new Set(['aladin'])) };
+    service = new ProviderConfigService(db as never, undefined, preferences as never);
+    db.__storedIdRows.mockResolvedValueOnce([{ bookId: 7 }]);
+
+    const statuses = await service.getProviderStatuses(await service.getConfig());
+
+    expect(statuses.find((s) => s.key === MetadataProviderKey.LUBIMYCZYTAC)?.movedOut?.inUse).toBe(true);
+    expect(statuses.find((s) => s.key === MetadataProviderKey.ALADIN)?.movedOut?.inUse).toBe(true);
+    // Aladin was settled by the field rule, so only LubimyCzytac needed the id probe.
+    expect(db.__storedIdRows).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not count the stored ids of a closed source, which need nothing done', async () => {
+    const preferences = { providersNamedInRules: vi.fn().mockResolvedValue(new Set()) };
+    service = new ProviderConfigService(db as never, undefined, preferences as never);
+    db.__storedIdRows.mockResolvedValue([{ bookId: 7 }]);
+
+    const statuses = await service.getProviderStatuses(await service.getConfig());
+
+    expect(statuses.find((s) => s.key === MetadataProviderKey.LUBIMYCZYTAC)?.movedOut?.inUse).toBe(true);
+    expect(statuses.find((s) => s.key === MetadataProviderKey.ALADIN)?.movedOut?.inUse).toBe(false);
+    expect(db.__storedIdRows).toHaveBeenCalledTimes(1);
+  });
+
+  it('lists a moved-out source only until it is registered again', async () => {
+    const httpProviders = {
+      registered: () => [{ key: 'lubimyczytac', label: 'LubimyCzytac', enabled: true, status: 'ok', info: { supportedFields: ['title'] } }],
+    };
+    service = new ProviderConfigService(db as never, httpProviders as never);
+
+    const statuses = await service.getProviderStatuses(await service.getConfig());
+
+    expect(statuses.filter((s) => s.movedOut).map((s) => s.key)).toEqual([MetadataProviderKey.ALADIN]);
+  });
+
+  it('deletes the stored settings of sources that moved out, Aladin key included', async () => {
+    db.__tx.query.appSettings.findFirst.mockResolvedValue({
+      value: JSON.stringify({
+        google: { enabled: true, apiKey: 'g' },
+        aladin: { enabled: true, ttbKey: 'ttb-secret' },
+        lubimyczytac: { enabled: true },
+      }),
+    });
+
+    await service.onModuleInit();
+
+    expect(db.__txUpdateChain.set).toHaveBeenCalledWith({ value: JSON.stringify({ google: { enabled: true, apiKey: 'g' } }) });
+  });
+
+  it('leaves stored settings alone when no moved-out source is in them', async () => {
+    db.__tx.query.appSettings.findFirst.mockResolvedValue({ value: JSON.stringify({ google: { enabled: true, apiKey: 'g' } }) });
+
+    await service.onModuleInit();
+
+    expect(db.__tx.update).not.toHaveBeenCalled();
   });
 
   it('reports hardcover as configured when api key is present', async () => {
@@ -388,8 +482,10 @@ describe('ProviderConfigService', () => {
       itunes: { enabled: true, coverResolution: 'high' },
       audible: { enabled: false, domain: 'com' },
       audnexus: { enabled: false },
+      librofm: { enabled: false },
       comicvine: { enabled: false, apiKey: '' },
       ranobedb: { enabled: false },
+      kobo: { enabled: false, country: 'us', language: 'en' },
     });
 
     expect(statuses.find((s) => s.key === MetadataProviderKey.HARDCOVER)?.configured).toBe(true);
@@ -470,6 +566,41 @@ describe('ProviderConfigService', () => {
     expect(result.ok).toBe(false);
     expect(result.status).toBe('warning');
     expect(result.message).toContain('bot-check');
+    expect(fetchMock.mock.calls[0][1]?.headers).not.toHaveProperty('referer');
+  });
+
+  it('returns warning for Amazon interstitial challenge responses', async () => {
+    db.query.appSettings.findFirst.mockResolvedValue(undefined);
+    fetchMock.mockResolvedValue(
+      new Response(
+        '<script>function triggerInterstitialChallenge() { xhr.open("POST", "/_sec/verify?provider=interstitial"); xhr.send(JSON.stringify({"bm-verify":"token"})); }</script>',
+        { status: 200 },
+      ),
+    );
+
+    const result = await service.testProvider(MetadataProviderKey.AMAZON, {
+      amazon: { cookie: 'session-cookie' },
+    });
+
+    expect(result).toEqual({
+      key: MetadataProviderKey.AMAZON,
+      ok: false,
+      status: 'warning',
+      message: 'Amazon responded with a bot-check page. Use a fresh browser session cookie.',
+    });
+  });
+
+  it('falls back to the allowlisted Amazon origin for an untrusted domain', async () => {
+    db.query.appSettings.findFirst.mockResolvedValue(undefined);
+    fetchMock.mockResolvedValue(new Response('<html>Amazon results</html>', { status: 200 }));
+
+    await service.testProvider(MetadataProviderKey.AMAZON, {
+      amazon: { domain: 'localhost' },
+    });
+
+    const requestUrl = fetchMock.mock.calls[0]?.[0];
+    expect(requestUrl).toBeInstanceOf(URL);
+    expect((requestUrl as URL).hostname).toBe('www.amazon.com');
   });
 
   it('rejects unsupported provider test requests', async () => {

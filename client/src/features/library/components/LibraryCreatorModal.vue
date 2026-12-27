@@ -1,519 +1,832 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed } from 'vue'
-import { X, ChevronLeft, ChevronRight, Check, Info, FolderOpen, ScanLine, Clock, Users, Tags, BookOpen, FileEdit } from 'lucide-vue-next'
-import type { CoverAspectRatio, Library, OrganizationMode } from '@bookorbit/types'
+import { computed, nextTick, onMounted, provide, ref, watch, type Component } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useMediaQuery } from '@vueuse/core'
+import {
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  CircleCheck,
+  Clock,
+  Ellipsis,
+  FileCode,
+  FilePenLine,
+  FolderOpen,
+  Images,
+  Info,
+  Library as LibraryIcon,
+  Loader2,
+  Plus,
+  RefreshCw,
+  ScanLine,
+  Tags,
+  Trash2,
+  TriangleAlert,
+  Users,
+  X,
+} from '@lucide/vue'
+import { isMagazinesRegexMetadata, isReadAlongFormatKey, type CoverAspectRatio, type Library, type OrganizationMode } from '@bookorbit/types'
+import AppIcon from '@/components/AppIcon.vue'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { useModal } from '@/composables/useModal'
+import { formatNumber } from '@/i18n/formatters'
 import { api } from '@/lib/api'
-import { useLibraryCreator } from '../composables/useLibraryCreator'
-import LibraryCreatorDetails from './LibraryCreatorDetails.vue'
-import LibraryCreatorFolders from './LibraryCreatorFolders.vue'
-import LibraryCreatorScanner from './LibraryCreatorScanner.vue'
-import LibraryCreatorSchedule from './LibraryCreatorSchedule.vue'
+import { useLibraryAddedAt } from '../composables/useLibraryAddedAt'
+import { useRegexMetadataReapply } from '../composables/useRegexMetadataReapply'
+import { LIBRARY_ACCESS_KEY, useLibraryAccess } from '../composables/useLibraryAccess'
+import { useLibraryCreator, type LibraryCreatorSectionId } from '../composables/useLibraryCreator'
+import { writtenKindCount } from '../utils/library-summary'
 import LibraryCreatorAccess from './LibraryCreatorAccess.vue'
+import LibraryCreatorDetails from './LibraryCreatorDetails.vue'
+import LibraryCreatorFileWrite from './LibraryCreatorFileWrite.vue'
+import LibraryCreatorFolders from './LibraryCreatorFolders.vue'
 import LibraryCreatorMetadata from './LibraryCreatorMetadata.vue'
 import LibraryCreatorReading from './LibraryCreatorReading.vue'
-import LibraryCreatorFileWrite from './LibraryCreatorFileWrite.vue'
+import LibraryCreatorScanner from './LibraryCreatorScanner.vue'
+import LibraryCreatorSchedule from './LibraryCreatorSchedule.vue'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   library?: Library | null
+  /** The section to open on, e.g. from an Edit button beside that part of the library. */
+  initialSection?: LibraryCreatorSectionId
+  /** Create mode only: a library whose settings seed the new one. Its folders and access are not copied. */
+  template?: Library | null
 }>()
 
 const emit = defineEmits<{
   close: []
   saved: [library: Library]
+  scan: [library: Library]
+  refreshCovers: [library: Library]
+  syncFiles: [library: Library]
+  remove: [library: Library]
 }>()
 
+const SECTION_ICONS: Record<LibraryCreatorSectionId, Component> = {
+  details: LibraryIcon,
+  folders: FolderOpen,
+  scanner: ScanLine,
+  metadata: Tags,
+  reading: BookOpen,
+  schedule: Clock,
+  fileWrite: FilePenLine,
+  access: Users,
+}
+const SECTION_COMPONENTS: Record<LibraryCreatorSectionId, Component> = {
+  details: LibraryCreatorDetails,
+  folders: LibraryCreatorFolders,
+  scanner: LibraryCreatorScanner,
+  metadata: LibraryCreatorMetadata,
+  reading: LibraryCreatorReading,
+  schedule: LibraryCreatorSchedule,
+  fileWrite: LibraryCreatorFileWrite,
+  access: LibraryCreatorAccess,
+}
+
 const creator = useLibraryCreator()
-const { form, mode, editingLibraryId, loading, prescanLoading, prescanResult, error } = creator
+const { form, mode, editingLibraryId, loading, folderChecks, stats, error, validationErrors } = creator
+const access = useLibraryAccess(editingLibraryId)
+provide(LIBRARY_ACCESS_KEY, access)
+const addedAtRecompute = useLibraryAddedAt(editingLibraryId)
+const regexReapply = useRegexMetadataReapply(editingLibraryId)
+/** Custom path rules the Series folders layout replaced in this session, kept outside the saved form. */
+const replacedRegexMetadata = ref<Library['regexMetadata']>(null)
 
-type SectionId = 'details' | 'folders' | 'scanner' | 'metadata' | 'fileWrite' | 'reading' | 'schedule' | 'access'
+/** Below this the sheet cannot carry the rail, so sections become a drill-in list. */
+const isWide = useMediaQuery('(min-width: 768px)')
 
-const ALL_SECTIONS: { id: SectionId; label: string; icon: unknown; component: unknown }[] = [
-  { id: 'details', label: 'Details', icon: Info, component: LibraryCreatorDetails },
-  { id: 'folders', label: 'Folders', icon: FolderOpen, component: LibraryCreatorFolders },
-  { id: 'scanner', label: 'Scanner', icon: ScanLine, component: LibraryCreatorScanner },
-  { id: 'metadata', label: 'Metadata', icon: Tags, component: LibraryCreatorMetadata },
-  { id: 'fileWrite', label: 'File Write', icon: FileEdit, component: LibraryCreatorFileWrite },
-  { id: 'reading', label: 'Reading', icon: BookOpen, component: LibraryCreatorReading },
-  { id: 'schedule', label: 'Schedule', icon: Clock, component: LibraryCreatorSchedule },
-  { id: 'access', label: 'Access', icon: Users, component: LibraryCreatorAccess },
-]
+const panel = ref<HTMLElement | null>(null)
+const discardButton = ref<HTMLButtonElement | null>(null)
+const activeSection = ref<LibraryCreatorSectionId | null>(null)
+const initializing = ref(true)
+const initializationWarning = ref(false)
+const initialFormSnapshot = ref('')
+const nestedModalOpen = ref(false)
+const menuOpen = ref(false)
+const attemptedSave = ref(false)
+const pendingLeave = ref<(() => void) | null>(null)
+const createdLibrary = ref<Library | null>(null)
 
-// Access is only meaningful after a library exists
-const sections = computed(() => (mode.value === 'create' ? ALL_SECTIONS.slice(0, 7) : ALL_SECTIONS))
+const creating = computed(() => mode.value === 'create')
+const isDirty = computed(() => !initializing.value && initialFormSnapshot.value !== JSON.stringify(form))
+const requiredSetupValid = computed(() => !validationErrors.value.details && !validationErrors.value.folders)
+const showActionsMenu = computed(() => Boolean(props.library) && !creating.value && !createdLibrary.value)
 
-// ── Stepper state ──────────────────────────────────────────────────────────
+const SECTION_IDS: LibraryCreatorSectionId[] = ['details', 'folders', 'scanner', 'metadata', 'reading', 'schedule', 'fileWrite', 'access']
 
-const stepIndex = ref(0)
-const visitedUpTo = ref(0) // highest step reached in create mode
-
-const activeSection = computed(() => sections.value[stepIndex.value])
-const ActiveComponent = computed(() => activeSection.value?.component)
-const activeId = computed(() => activeSection.value?.id ?? 'details')
-
-const isFirstStep = computed(() => stepIndex.value === 0)
-const isLastStep = computed(() => stepIndex.value === sections.value.length - 1)
-
-function goTo(index: number) {
-  if (index < 0 || index >= sections.value.length) return
-  // In create mode, can only jump to visited steps (not ahead)
-  if (mode.value === 'create' && index > visitedUpTo.value) return
-  stepIndex.value = index
-  mobileView.value = 'content'
-}
-
-function next() {
-  if (isLastStep.value) return
-  stepIndex.value++
-  if (stepIndex.value > visitedUpTo.value) visitedUpTo.value = stepIndex.value
-  mobileView.value = 'content'
-}
-
-function back() {
-  if (isFirstStep.value) {
-    emit('close')
-    return
-  }
-  stepIndex.value--
-  mobileView.value = 'content'
-}
-
-// ── Mobile ─────────────────────────────────────────────────────────────────
-
-const mobileView = ref<'nav' | 'content'>('nav')
-
-// ── Init ───────────────────────────────────────────────────────────────────
-
-onMounted(async () => {
-  if (props.library) {
-    const res = await api(`/api/v1/libraries/${props.library.id}`)
-    const full: Library = res.ok ? await res.json() : props.library
-    creator.initEdit(full)
-    visitedUpTo.value = ALL_SECTIONS.length - 1 // all unlocked in edit
-  } else {
-    creator.initCreate()
-    visitedUpTo.value = 0
-  }
-  stepIndex.value = 0
-  mobileView.value = mode.value === 'create' ? 'content' : 'nav'
+const modeLabel = computed(() => {
+  if (isMagazinesRegexMetadata(form.regexMetadata)) return t('library.creator.scanner.scanMode.magazines.title')
+  return form.organizationMode === 'book_per_file'
+    ? t('library.creator.scanner.scanMode.fileAsBook.title')
+    : t('library.creator.scanner.scanMode.folderAsBook.title')
 })
 
-// ── Save ───────────────────────────────────────────────────────────────────
-
-async function handleSave() {
-  const saved = await creator.save()
-  if (saved) emit('saved', saved)
-}
-
-// ── Keyboard ───────────────────────────────────────────────────────────────
-
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') emit('close')
-}
-onMounted(() => document.addEventListener('keydown', onKeydown))
-onUnmounted(() => document.removeEventListener('keydown', onKeydown))
-
-// ── Section props / events ─────────────────────────────────────────────────
-
-const title = computed(() => (props.library ? `Edit: ${props.library.name}` : 'Create Library'))
-
-const stepValid = computed(() => {
-  const id = activeId.value
-  if (id === 'details') return form.name.trim().length > 0 && Boolean(form.icon?.trim())
-  if (id === 'folders') return form.folders.length > 0
-  return true
+const checkedFileCount = computed(() => {
+  let files = 0
+  let checked = 0
+  for (const folder of form.folders) {
+    const check = folderChecks.value[folder]
+    if (check?.state !== 'checked') continue
+    checked += 1
+    if (check.accessible) files += check.fileCount
+  }
+  return checked > 0 ? files : null
 })
+
+const heldFormatCounts = computed(() => stats.value?.heldFormatCounts ?? stats.value?.formatCounts ?? null)
+
+const leadFormat = computed(() => {
+  // Read-along EPUBs are a subset of EPUBs the counts cannot see, so the summary names the plain format.
+  const lead = form.formatPriority.find((key) => {
+    if (isReadAlongFormatKey(key)) return false
+    const imported = form.allowedFormats.length === 0 || form.allowedFormats.includes(key)
+    return imported && (!heldFormatCounts.value || (heldFormatCounts.value[key] ?? 0) > 0)
+  })
+  return lead ? lead.toUpperCase() : ''
+})
+
+const writtenKinds = computed(() => writtenKindCount(form))
+
+const scheduleLabel = computed(() => {
+  const cron = form.autoScanCronExpression
+  const presets: Record<string, string> = {
+    '0 * * * *': t('library.creator.schedule.presets.hourly'),
+    '0 */6 * * *': t('library.creator.schedule.presets.every6Hours'),
+    '0 */12 * * *': t('library.creator.schedule.presets.every12Hours'),
+    '0 0 * * *': t('library.creator.schedule.presets.daily'),
+    '0 0 * * 1': t('library.creator.schedule.presets.weekly'),
+  }
+  return cron ? (presets[cron] ?? t('library.creator.summary.customSchedule')) : null
+})
+
+function summaryFor(id: LibraryCreatorSectionId): string {
+  switch (id) {
+    case 'details':
+      if (!form.name.trim()) return t('library.creator.summary.needsName')
+      if (!form.icon?.trim()) return t('library.creator.summary.needsIcon')
+      return form.coverAspectRatio === '1/1'
+        ? t('library.creator.summary.detailsSquare', { name: form.name })
+        : t('library.creator.summary.detailsPortrait', { name: form.name })
+    case 'folders':
+      if (form.folders.length === 0) return t('library.creator.summary.needsFolder')
+      if (checkedFileCount.value !== null)
+        return t('library.creator.summary.foldersFiles', { folders: form.folders.length, files: checkedFileCount.value })
+      if (stats.value) return t('library.creator.summary.foldersBooks', { folders: form.folders.length, books: stats.value.totalBooks })
+      return t('library.creator.summary.folders', { folders: form.folders.length })
+    case 'scanner':
+      return form.allowedFormats.length === 0
+        ? t('library.creator.summary.scannerAll', { mode: modeLabel.value })
+        : t('library.creator.summary.scannerSome', { mode: modeLabel.value, count: form.allowedFormats.length })
+    case 'metadata':
+      if (form.regexMetadata && form.metadataPrecedence[0] === 'regex')
+        return t('library.creator.metadata.regex.summary', { format: leadFormat.value })
+      return form.metadataPrecedence[0] === 'opfFile'
+        ? t('library.creator.summary.metadataOpf', { format: leadFormat.value })
+        : t('library.creator.summary.metadataFile', { format: leadFormat.value })
+    case 'reading':
+      return t('library.creator.summary.reading', { start: percent(form.readingThreshold), finish: percent(form.markAsFinishedPercentComplete) })
+    case 'schedule': {
+      if (form.watch && scheduleLabel.value) return t('library.creator.summary.watchingScheduled', { schedule: scheduleLabel.value })
+      if (form.watch) return t('library.creator.summary.watchingOnly')
+      if (scheduleLabel.value) return t('library.creator.summary.scheduledOnly', { schedule: scheduleLabel.value })
+      return t('library.creator.summary.manualOnly')
+    }
+    case 'fileWrite':
+      if (form.readOnly) return t('library.readOnly.title')
+      if (form.fileWriteEnabled && form.fileRenameEnabled) return t('library.creator.summary.writesAndRenames', { count: writtenKinds.value })
+      if (form.fileWriteEnabled) return t('library.creator.summary.writes', { count: writtenKinds.value })
+      if (form.fileRenameEnabled) return t('library.creator.summary.renames')
+      return t('library.creator.summary.untouched')
+    case 'access':
+      if (editingLibraryId.value === null) {
+        return access.pending.value.length > 0
+          ? t('library.creator.summary.accessQueued', { count: access.pending.value.length })
+          : t('library.creator.summary.onlySuperusers')
+      }
+      return access.loaded.value ? t('library.creator.summary.accessPeople', { count: access.entries.value.length }) : ''
+  }
+}
+
+interface SectionEntry {
+  id: LibraryCreatorSectionId
+  label: string
+  summary: string
+  icon: Component
+  /** A required section that is not filled in yet, while creating. */
+  missing: boolean
+  /** A section holding a validation error after a save was attempted. */
+  invalid: boolean
+}
+
+const sections = computed<SectionEntry[]>(() =>
+  SECTION_IDS.map((id) => ({
+    id,
+    label: t(`library.creator.nav.${id}`),
+    summary: summaryFor(id),
+    icon: SECTION_ICONS[id],
+    missing: creating.value && (id === 'details' || id === 'folders') && Boolean(validationErrors.value[id]),
+    invalid: attemptedSave.value && Boolean(validationErrors.value[id]) && !(creating.value && (id === 'details' || id === 'folders')),
+  })),
+)
+
+const activeEntry = computed(() => sections.value.find((section) => section.id === activeSection.value) ?? null)
+const activeDescription = computed(() => {
+  if (!activeSection.value) return ''
+  return t(`library.creator.nav.descriptions.${activeSection.value}`)
+})
+const ActiveComponent = computed(() => (activeSection.value ? SECTION_COMPONENTS[activeSection.value] : null))
+const showSectionList = computed(() => !isWide.value && activeSection.value === null)
+
+const headerTitle = computed(() => {
+  if (creating.value) return t('library.creator.sheet.createTitle')
+  return form.name.trim() || props.library?.name || t('library.creator.sheet.editFallbackTitle')
+})
+const headerSubtitle = computed(() => {
+  if (creating.value) return t('library.creator.sheet.createHint')
+  if (stats.value)
+    return t('library.creator.sheet.editSubtitle', { books: stats.value.totalBooks, folders: form.folders.length, mode: modeLabel.value })
+  return t('library.creator.sheet.editSubtitleNoBooks', { folders: form.folders.length, mode: modeLabel.value })
+})
+
+const displayedError = computed(() => {
+  if (error.value) return error.value
+  if (!attemptedSave.value || !activeSection.value) return null
+  return validationErrors.value[activeSection.value] ?? null
+})
+
+const createHint = computed(() => (requiredSetupValid.value ? t('library.creator.sheet.readyHint') : t('library.creator.sheet.needsHint')))
 
 const sectionProps = computed(() => ({
   details: { name: form.name, icon: form.icon, coverAspectRatio: form.coverAspectRatio },
-  folders: { folders: form.folders, prescanResult: prescanResult.value, prescanLoading: prescanLoading.value },
+  folders: {
+    folders: form.folders,
+    checks: folderChecks.value,
+    stats: stats.value,
+    libraryName: form.name,
+    libraryIcon: form.icon,
+    libraryId: editingLibraryId.value,
+    organizationMode: form.organizationMode,
+    organizationModeLocked: !creating.value,
+  },
   scanner: {
     organizationMode: form.organizationMode,
+    organizationModeLocked: !creating.value,
     allowedFormats: form.allowedFormats,
+    addedAtSource: form.addedAtSource,
+    canRecomputeAddedAt: !creating.value,
+    storedAddedAtSource: creator.storedAddedAtSource.value,
+    recomputingAddedAt: addedAtRecompute.running.value,
+    recomputeJob: addedAtRecompute.job.value,
+    recomputeErrorKey: addedAtRecompute.errorKey.value,
     excludePatterns: form.excludePatterns,
+    regexMetadata: form.regexMetadata ?? null,
+    replacedRegexMetadata: replacedRegexMetadata.value,
   },
   metadata: {
     metadataPrecedence: form.metadataPrecedence,
+    regexMetadata: form.regexMetadata ?? null,
+    libraryId: creator.editingLibraryId.value ?? undefined,
     formatPriority: form.formatPriority,
-  },
-  fileWrite: {
-    fileRenameEnabled: form.fileRenameEnabled,
-    fileWriteEnabled: form.fileWriteEnabled,
-    fileWriteWriteCover: form.fileWriteWriteCover,
-    fileWriteEpubEnabled: form.fileWriteEpubEnabled,
-    fileWriteEpubMaxFileSizeMb: form.fileWriteEpubMaxFileSizeMb,
-    fileWritePdfEnabled: form.fileWritePdfEnabled,
-    fileWritePdfMaxFileSizeMb: form.fileWritePdfMaxFileSizeMb,
-    fileWriteCbxEnabled: form.fileWriteCbxEnabled,
-    fileWriteCbxMaxFileSizeMb: form.fileWriteCbxMaxFileSizeMb,
-    fileWriteAudioEnabled: form.fileWriteAudioEnabled,
-    fileWriteAudioMaxFileSizeMb: form.fileWriteAudioMaxFileSizeMb,
+    allowedFormats: form.allowedFormats,
+    formatCounts: heldFormatCounts.value,
+    organizationMode: form.organizationMode,
+    canReapplyRules: !creating.value,
+    storedRegexMetadata: creator.storedRegexMetadata.value ?? null,
+    reapplyingRules: regexReapply.running.value,
+    reapplyJob: regexReapply.job.value,
+    reapplyErrorKey: regexReapply.errorKey.value,
   },
   reading: {
     readingThreshold: form.readingThreshold,
     markAsFinishedPercentComplete: form.markAsFinishedPercentComplete,
   },
-  schedule: { watch: form.watch, autoScanCronExpression: form.autoScanCronExpression },
+  schedule: {
+    watch: form.watch,
+    autoScanCronExpression: form.autoScanCronExpression,
+  },
+  fileWrite: {
+    fileRenameEnabled: form.fileRenameEnabled,
+    readOnly: form.readOnly,
+    fileWriteEnabled: form.fileWriteEnabled,
+    fileWriteWriteCover: form.fileWriteWriteCover,
+    fileWriteEpubEnabled: form.fileWriteEpubEnabled,
+    fileWriteEpubMaxFileSizeMb: form.fileWriteEpubMaxFileSizeMb,
+    fileWriteFb2Enabled: form.fileWriteFb2Enabled,
+    fileWriteFb2MaxFileSizeMb: form.fileWriteFb2MaxFileSizeMb,
+    fileWritePdfEnabled: form.fileWritePdfEnabled,
+    fileWritePdfMaxFileSizeMb: form.fileWritePdfMaxFileSizeMb,
+    fileWriteCbxEnabled: form.fileWriteCbxEnabled,
+    fileWriteCbxMaxFileSizeMb: form.fileWriteCbxMaxFileSizeMb,
+    fileWriteKindleEnabled: form.fileWriteKindleEnabled,
+    fileWriteKindleMaxFileSizeMb: form.fileWriteKindleMaxFileSizeMb,
+    fileWriteAudioEnabled: form.fileWriteAudioEnabled,
+    fileWriteAudioMaxFileSizeMb: form.fileWriteAudioMaxFileSizeMb,
+    fileWriteAllFiles: form.fileWriteAllFiles,
+    fileWriteReadAlongEnabled: form.fileWriteReadAlongEnabled,
+    fileWriteReadAlongMaxFileSizeMb: form.fileWriteReadAlongMaxFileSizeMb,
+    formatCounts: stats.value?.formatCounts ?? null,
+  },
   access: { libraryId: editingLibraryId.value },
 }))
 
-function getSectionProps(id: SectionId) {
-  return sectionProps.value[id]
+const activeProps = computed(() => (activeSection.value ? sectionProps.value[activeSection.value] : {}))
+
+watch(
+  () => JSON.stringify(form),
+  () => {
+    error.value = null
+  },
+)
+
+watch(isWide, (wide) => {
+  if (wide && activeSection.value === null) activeSection.value = 'details'
+})
+
+/** A library created with grants that failed stays open on Access; once a retry clears them, it is done. */
+watch(
+  () => access.failedGrants.value.length,
+  (failed) => {
+    if (failed === 0 && createdLibrary.value) emit('saved', createdLibrary.value)
+  },
+)
+
+function percent(value: number): string {
+  return formatNumber(value / 100, { style: 'percent', maximumFractionDigits: 2 })
 }
 
-function onSectionEvent(id: SectionId, event: string, value: unknown) {
-  if (event === 'update:name') form.name = value as string
-  else if (event === 'update:icon') form.icon = value as string | null
-  else if (event === 'update:coverAspectRatio') form.coverAspectRatio = value as CoverAspectRatio
-  else if (event === 'update:folders') form.folders = value as string[]
-  else if (event === 'prescan') creator.runPrescan()
-  else if (event === 'update:organizationMode') form.organizationMode = value as OrganizationMode
-  else if (event === 'update:metadataPrecedence') form.metadataPrecedence = value as string[]
-  else if (event === 'update:formatPriority') form.formatPriority = value as string[]
-  else if (event === 'update:allowedFormats') form.allowedFormats = value as string[]
-  else if (event === 'update:excludePatterns') form.excludePatterns = value as string[]
-  else if (event === 'update:readingThreshold') form.readingThreshold = value as number
-  else if (event === 'update:markAsFinishedPercentComplete') form.markAsFinishedPercentComplete = value as number
-  else if (event === 'update:watch') form.watch = value as boolean
-  else if (event === 'update:autoScanCronExpression') form.autoScanCronExpression = value as string | null
-  else if (event === 'update:fileRenameEnabled') form.fileRenameEnabled = value as boolean
-  else if (event === 'update:fileWriteEnabled') form.fileWriteEnabled = value as boolean
-  else if (event === 'update:fileWriteWriteCover') form.fileWriteWriteCover = value as boolean
-  else if (event === 'update:fileWriteEpubEnabled') form.fileWriteEpubEnabled = value as boolean
-  else if (event === 'update:fileWriteEpubMaxFileSizeMb') form.fileWriteEpubMaxFileSizeMb = value as number
-  else if (event === 'update:fileWritePdfEnabled') form.fileWritePdfEnabled = value as boolean
-  else if (event === 'update:fileWritePdfMaxFileSizeMb') form.fileWritePdfMaxFileSizeMb = value as number
-  else if (event === 'update:fileWriteCbxEnabled') form.fileWriteCbxEnabled = value as boolean
-  else if (event === 'update:fileWriteCbxMaxFileSizeMb') form.fileWriteCbxMaxFileSizeMb = value as number
-  else if (event === 'update:fileWriteAudioEnabled') form.fileWriteAudioEnabled = value as boolean
-  else if (event === 'update:fileWriteAudioMaxFileSizeMb') form.fileWriteAudioMaxFileSizeMb = value as number
+function selectSection(id: LibraryCreatorSectionId) {
+  activeSection.value = id
 }
+
+function backToSections() {
+  activeSection.value = null
+}
+
+async function askToLeave(action: () => void) {
+  pendingLeave.value = action
+  await nextTick()
+  discardButton.value?.focus()
+}
+
+function confirmLeave() {
+  const action = pendingLeave.value
+  pendingLeave.value = null
+  action?.()
+}
+
+function cancelLeave() {
+  pendingLeave.value = null
+}
+
+function leaveThen(action: () => void) {
+  if (isDirty.value) void askToLeave(action)
+  else action()
+}
+
+function closeEditor() {
+  emit('close')
+}
+
+function requestClose() {
+  if (loading.value || nestedModalOpen.value) return
+  if (pendingLeave.value) {
+    cancelLeave()
+    return
+  }
+  if (createdLibrary.value) {
+    emit('saved', createdLibrary.value)
+    return
+  }
+  leaveThen(closeEditor)
+}
+
+function goToFirstInvalidSection(): boolean {
+  const invalid = SECTION_IDS.find((id) => validationErrors.value[id])
+  if (!invalid) return false
+  activeSection.value = invalid
+  return true
+}
+
+async function handleSave() {
+  attemptedSave.value = true
+  if (goToFirstInvalidSection()) return
+  const wasCreating = creating.value
+  const saved = await creator.save()
+  if (!saved) return
+  if (wasCreating && access.pending.value.length > 0) {
+    // Grants need the library to exist, so the editor becomes an editor for it before sending them.
+    creator.initEdit(saved)
+    initialFormSnapshot.value = JSON.stringify(form)
+    const failed = await access.applyPending()
+    if (failed > 0) {
+      createdLibrary.value = saved
+      activeSection.value = 'access'
+      return
+    }
+  }
+  emit('saved', saved)
+}
+
+function finishCreate() {
+  if (createdLibrary.value) emit('saved', createdLibrary.value)
+}
+
+function handleMenuOpen(value: boolean) {
+  menuOpen.value = value
+}
+
+function runScan() {
+  if (props.library) emit('scan', props.library)
+}
+
+function runRefreshCovers() {
+  if (props.library) emit('refreshCovers', props.library)
+}
+
+function runSyncFiles() {
+  const library = props.library
+  if (library) leaveThen(() => emit('syncFiles', library))
+}
+
+function runRemove() {
+  const library = props.library
+  if (library) leaveThen(() => emit('remove', library))
+}
+
+function handleFoldersUpdate(value: string[]) {
+  const added = value.filter((folder) => !form.folders.includes(folder))
+  form.folders = value
+  if (added.length > 0) void creator.checkFolders(added)
+}
+
+function handleCheckFolders(paths: string[]) {
+  void creator.checkFolders(paths)
+}
+
+function handleNestedModalChange(value: boolean) {
+  nestedModalOpen.value = value
+}
+
+function handleRecomputeAddedAt() {
+  if (!addedAtRecompute.running.value) void addedAtRecompute.start()
+}
+
+function handleReapplyRegexMetadata() {
+  if (!regexReapply.running.value) void regexReapply.start()
+}
+
+function handleWatchUpdate(value: boolean) {
+  form.watch = value
+}
+
+function handleWriteCoverUpdate(value: boolean) {
+  form.fileWriteWriteCover = value
+}
+
+const sectionListeners = {
+  'update:name': (value: string) => (form.name = value),
+  'update:icon': (value: string | null) => (form.icon = value),
+  'update:coverAspectRatio': (value: CoverAspectRatio) => (form.coverAspectRatio = value),
+  'update:folders': handleFoldersUpdate,
+  'update:organizationMode': (value: OrganizationMode) => (form.organizationMode = value),
+  'update:addedAtSource': (value: Library['addedAtSource']) => (form.addedAtSource = value),
+  recompute: handleRecomputeAddedAt,
+  reapply: handleReapplyRegexMetadata,
+  check: handleCheckFolders,
+  'update:regexMetadata': (value: Library['regexMetadata']) => (form.regexMetadata = value),
+  'update:replacedRegexMetadata': (value: Library['regexMetadata']) => (replacedRegexMetadata.value = value),
+  'update:metadataPrecedence': (value: string[]) => (form.metadataPrecedence = value),
+  'update:formatPriority': (value: string[]) => (form.formatPriority = value),
+  'update:allowedFormats': (value: string[]) => (form.allowedFormats = value),
+  'update:excludePatterns': (value: string[]) => (form.excludePatterns = value),
+  'update:readingThreshold': (value: number) => (form.readingThreshold = value),
+  'update:markAsFinishedPercentComplete': (value: number) => (form.markAsFinishedPercentComplete = value),
+  'update:watch': handleWatchUpdate,
+  'update:autoScanCronExpression': (value: string | null) => (form.autoScanCronExpression = value),
+  'update:fileRenameEnabled': (value: boolean) => (form.fileRenameEnabled = value),
+  'update:readOnly': (value: boolean) => (form.readOnly = value),
+  'update:fileWriteEnabled': (value: boolean) => (form.fileWriteEnabled = value),
+  'update:fileWriteWriteCover': handleWriteCoverUpdate,
+  'update:fileWriteEpubEnabled': (value: boolean) => (form.fileWriteEpubEnabled = value),
+  'update:fileWriteEpubMaxFileSizeMb': (value: number) => (form.fileWriteEpubMaxFileSizeMb = value),
+  'update:fileWriteFb2Enabled': (value: boolean) => (form.fileWriteFb2Enabled = value),
+  'update:fileWriteFb2MaxFileSizeMb': (value: number) => (form.fileWriteFb2MaxFileSizeMb = value),
+  'update:fileWritePdfEnabled': (value: boolean) => (form.fileWritePdfEnabled = value),
+  'update:fileWritePdfMaxFileSizeMb': (value: number) => (form.fileWritePdfMaxFileSizeMb = value),
+  'update:fileWriteCbxEnabled': (value: boolean) => (form.fileWriteCbxEnabled = value),
+  'update:fileWriteCbxMaxFileSizeMb': (value: number) => (form.fileWriteCbxMaxFileSizeMb = value),
+  'update:fileWriteKindleEnabled': (value: boolean) => (form.fileWriteKindleEnabled = value),
+  'update:fileWriteKindleMaxFileSizeMb': (value: number) => (form.fileWriteKindleMaxFileSizeMb = value),
+  'update:fileWriteAudioEnabled': (value: boolean) => (form.fileWriteAudioEnabled = value),
+  'update:fileWriteAudioMaxFileSizeMb': (value: number) => (form.fileWriteAudioMaxFileSizeMb = value),
+  'update:fileWriteAllFiles': (value: boolean) => (form.fileWriteAllFiles = value),
+  'update:fileWriteReadAlongEnabled': (value: boolean) => (form.fileWriteReadAlongEnabled = value),
+  'update:fileWriteReadAlongMaxFileSizeMb': (value: number) => (form.fileWriteReadAlongMaxFileSizeMb = value),
+  'update:pickerOpen': handleNestedModalChange,
+  'update:regexOpen': handleNestedModalChange,
+}
+
+useModal({
+  container: panel,
+  onClose: requestClose,
+  disabled: () => nestedModalOpen.value || menuOpen.value || loading.value,
+})
+
+async function initialize() {
+  if (props.library) {
+    try {
+      const response = await api(`/api/v1/libraries/${props.library.id}`)
+      if (response.ok) creator.initEdit(await response.json())
+      else {
+        creator.initEdit(props.library)
+        initializationWarning.value = true
+      }
+    } catch {
+      creator.initEdit(props.library)
+      initializationWarning.value = true
+    }
+    void creator.loadStats()
+    void access.load()
+    return
+  }
+  if (props.template) {
+    creator.initFromTemplate(props.template, t('library.creator.copyName', { name: props.template.name }))
+    return
+  }
+  creator.initCreate()
+}
+
+function startingSection(): LibraryCreatorSectionId | null {
+  const requested = props.initialSection && SECTION_IDS.includes(props.initialSection) ? props.initialSection : null
+  if (requested) return requested
+  return isWide.value ? 'details' : null
+}
+
+onMounted(async () => {
+  try {
+    await initialize()
+  } finally {
+    activeSection.value = startingSection()
+    initialFormSnapshot.value = JSON.stringify(form)
+    initializing.value = false
+    if (creating.value && isWide.value) {
+      await nextTick()
+      panel.value?.querySelector<HTMLInputElement>('#library-name')?.focus()
+    }
+  }
+})
 </script>
 
 <template>
   <Teleport to="body">
-    <div class="fixed inset-0 z-70 flex items-center justify-center p-4">
-      <div class="absolute inset-0 bg-black/50 backdrop-blur-[2px]" @click="emit('close')" />
-
+    <div class="fixed inset-0 z-70 bg-scrim motion-safe:animate-in motion-safe:fade-in-0" role="presentation" @click.self="requestClose">
       <div
-        class="relative flex flex-col w-full max-w-3xl bg-background rounded-lg shadow-2xl overflow-hidden border border-border"
-        style="height: min(90vh, 720px)"
+        ref="panel"
+        class="fixed inset-y-0 end-0 flex w-full flex-col bg-background shadow-2xl outline-none sm:max-w-[56rem] sm:border-s sm:border-border motion-safe:animate-in motion-safe:duration-300 ltr:motion-safe:slide-in-from-right rtl:motion-safe:slide-in-from-left"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="library-creator-title"
+        aria-describedby="library-creator-description"
+        tabindex="-1"
       >
-        <!-- ── MOBILE: Nav list (edit mode only — create goes straight to content) ── -->
-        <Transition name="mobile-nav">
-          <div v-if="mobileView === 'nav'" class="md:hidden absolute inset-0 flex flex-col bg-background z-10">
-            <div class="flex items-center justify-between px-4 h-14 border-b border-border shrink-0">
-              <span class="text-base font-semibold text-foreground font-serif">{{ title }}</span>
-              <button
-                class="flex items-center justify-center w-8 h-8 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                @click="emit('close')"
-              >
-                <X :size="16" />
-              </button>
-            </div>
-            <div class="flex-1 overflow-y-auto">
-              <button
-                v-for="(section, i) in sections"
-                :key="section.id"
-                class="w-full flex items-center gap-3 px-4 py-4 border-b border-border/60 hover:bg-muted/50 transition-colors"
-                @click="goTo(i)"
-              >
-                <div class="flex items-center justify-center w-8 h-8 rounded-lg bg-primary/10 shrink-0">
-                  <component :is="section.icon" :size="15" class="text-primary" />
-                </div>
-                <span class="flex-1 text-sm font-medium text-foreground text-left">{{ section.label }}</span>
-              </button>
-            </div>
-            <div class="px-4 py-4 border-t border-border flex gap-3 justify-end">
-              <button
-                class="px-4 py-2 rounded-md border border-border text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                @click="emit('close')"
-              >
-                Cancel
-              </button>
-              <button
-                class="px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-                :disabled="loading"
-                @click="handleSave"
-              >
-                {{ loading ? 'Saving…' : 'Save changes' }}
-              </button>
-            </div>
-          </div>
-        </Transition>
-
-        <!-- ── MOBILE: Content ───────────────────────── -->
-        <Transition name="mobile-content">
-          <div v-if="mobileView === 'content'" class="md:hidden absolute inset-0 flex flex-col bg-background z-10">
-            <div class="flex items-center gap-1 px-2 h-14 border-b border-border shrink-0">
-              <button
-                v-if="mode === 'edit'"
-                class="flex items-center gap-1 px-2 py-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                @click="mobileView = 'nav'"
-              >
-                <ChevronLeft :size="18" />
-                <span class="text-sm">Back</span>
-              </button>
-              <span class="flex-1 text-sm font-medium text-foreground text-center" :class="mode === 'edit' ? 'pr-16' : ''">
-                {{ activeSection?.label }}
+        <header class="flex shrink-0 items-center gap-3 border-b border-border px-4 py-3 sm:px-5">
+          <button
+            v-if="!isWide && activeSection !== null"
+            type="button"
+            class="-ms-1 flex size-9 shrink-0 items-center justify-center rounded-lg text-foreground hover:bg-muted"
+            :aria-label="t('common.back')"
+            @click="backToSections"
+          >
+            <ChevronLeft :size="18" class="rtl:rotate-180" aria-hidden="true" />
+          </button>
+          <span class="flex size-9.5 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-primary" aria-hidden="true">
+            <AppIcon :icon="form.icon" :fallback="LibraryIcon" :size="18" />
+          </span>
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <h2 id="library-creator-title" class="truncate text-base font-semibold tracking-tight text-foreground">
+                {{ !isWide && activeEntry ? activeEntry.label : headerTitle }}
+              </h2>
+              <span v-if="isDirty" class="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                {{ t('library.creator.unsaved') }}
               </span>
-              <button
-                v-if="mode === 'create'"
-                class="flex items-center justify-center w-8 h-8 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors ml-auto"
-                @click="emit('close')"
-              >
-                <X :size="16" />
-              </button>
             </div>
-            <div class="flex-1 overflow-y-auto">
-              <component
-                :is="ActiveComponent"
-                v-bind="getSectionProps(activeId)"
-                @update:name="onSectionEvent(activeId, 'update:name', $event)"
-                @update:icon="onSectionEvent(activeId, 'update:icon', $event)"
-                @update:folders="onSectionEvent(activeId, 'update:folders', $event)"
-                @prescan="onSectionEvent(activeId, 'prescan', null)"
-                @update:organizationMode="onSectionEvent(activeId, 'update:organizationMode', $event)"
-                @update:metadataPrecedence="onSectionEvent(activeId, 'update:metadataPrecedence', $event)"
-                @update:formatPriority="onSectionEvent(activeId, 'update:formatPriority', $event)"
-                @update:allowedFormats="onSectionEvent(activeId, 'update:allowedFormats', $event)"
-                @update:excludePatterns="onSectionEvent(activeId, 'update:excludePatterns', $event)"
-                @update:coverAspectRatio="onSectionEvent(activeId, 'update:coverAspectRatio', $event)"
-                @update:readingThreshold="onSectionEvent(activeId, 'update:readingThreshold', $event)"
-                @update:markAsFinishedPercentComplete="onSectionEvent(activeId, 'update:markAsFinishedPercentComplete', $event)"
-                @update:watch="onSectionEvent(activeId, 'update:watch', $event)"
-                @update:autoScanCronExpression="onSectionEvent(activeId, 'update:autoScanCronExpression', $event)"
-                @update:fileRenameEnabled="onSectionEvent(activeId, 'update:fileRenameEnabled', $event)"
-                @update:fileWriteEnabled="onSectionEvent(activeId, 'update:fileWriteEnabled', $event)"
-                @update:fileWriteWriteCover="onSectionEvent(activeId, 'update:fileWriteWriteCover', $event)"
-                @update:fileWriteEpubEnabled="onSectionEvent(activeId, 'update:fileWriteEpubEnabled', $event)"
-                @update:fileWriteEpubMaxFileSizeMb="onSectionEvent(activeId, 'update:fileWriteEpubMaxFileSizeMb', $event)"
-                @update:fileWritePdfEnabled="onSectionEvent(activeId, 'update:fileWritePdfEnabled', $event)"
-                @update:fileWritePdfMaxFileSizeMb="onSectionEvent(activeId, 'update:fileWritePdfMaxFileSizeMb', $event)"
-                @update:fileWriteCbxEnabled="onSectionEvent(activeId, 'update:fileWriteCbxEnabled', $event)"
-                @update:fileWriteCbxMaxFileSizeMb="onSectionEvent(activeId, 'update:fileWriteCbxMaxFileSizeMb', $event)"
-                @update:fileWriteAudioEnabled="onSectionEvent(activeId, 'update:fileWriteAudioEnabled', $event)"
-                @update:fileWriteAudioMaxFileSizeMb="onSectionEvent(activeId, 'update:fileWriteAudioMaxFileSizeMb', $event)"
-              />
-            </div>
-            <div class="shrink-0 px-4 py-4 border-t border-border">
-              <p v-if="error" class="text-xs text-destructive mb-3">{{ error }}</p>
-              <div class="flex gap-3" :class="mode === 'create' ? 'justify-between' : 'justify-end'">
-                <!-- Create mode: Back / Next or Create -->
-                <template v-if="mode === 'create'">
-                  <button
-                    class="flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                    @click="back"
-                  >
-                    <X v-if="isFirstStep" :size="14" />
-                    <ChevronLeft v-else :size="14" />
-                    {{ isFirstStep ? 'Cancel' : 'Back' }}
-                  </button>
-                  <button
-                    v-if="!isLastStep"
-                    class="flex items-center gap-1.5 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-                    :disabled="!stepValid"
-                    @click="next"
-                  >
-                    Next
-                    <ChevronRight :size="14" />
-                  </button>
-                  <button
-                    v-else
-                    class="px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-                    :disabled="loading"
-                    @click="handleSave"
-                  >
-                    {{ loading ? 'Creating…' : 'Create library' }}
-                  </button>
-                </template>
-                <!-- Edit mode: Cancel / Save -->
-                <template v-else>
-                  <button
-                    class="flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                    @click="emit('close')"
-                  >
-                    <X :size="14" />
-                    Cancel
-                  </button>
-                  <button
-                    class="px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-                    :disabled="loading"
-                    @click="handleSave"
-                  >
-                    {{ loading ? 'Saving…' : 'Save changes' }}
-                  </button>
-                </template>
-              </div>
-            </div>
+            <p id="library-creator-description" class="mt-0.5 truncate text-xs text-muted-foreground">
+              {{ !isWide && activeEntry ? headerTitle : headerSubtitle }}
+            </p>
           </div>
-        </Transition>
+          <button
+            type="button"
+            class="-me-1 flex size-9 shrink-0 items-center justify-center rounded-lg text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            :aria-label="t('library.creator.closeAria')"
+            :disabled="loading"
+            @click="requestClose"
+          >
+            <X :size="18" aria-hidden="true" />
+          </button>
+        </header>
 
-        <!-- ── DESKTOP: Two-column ───────────────────── -->
-        <div class="hidden md:flex flex-1 min-h-0">
-          <!-- Left sidebar -->
-          <nav class="flex flex-col w-48 shrink-0 bg-muted/40 border-r border-border">
-            <div class="px-4 pt-5 pb-4 border-b border-border flex items-center justify-between shrink-0">
-              <span class="font-semibold text-foreground font-serif truncate">{{ title }}</span>
-              <button
-                class="flex items-center justify-center w-6 h-6 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0 ml-1"
-                @click="emit('close')"
-              >
-                <X :size="14" />
-              </button>
-            </div>
-
-            <div class="flex-1 overflow-y-auto py-3 px-2">
-              <button
-                v-for="(section, i) in sections"
-                :key="section.id"
-                class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-sm transition-colors relative"
-                :class="[
-                  stepIndex === i
-                    ? 'bg-background text-foreground font-medium shadow-sm'
-                    : mode === 'create' && i > visitedUpTo
-                      ? 'text-muted-foreground/60 cursor-not-allowed'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-muted/60 cursor-pointer',
-                ]"
-                :disabled="mode === 'create' && i > visitedUpTo"
-                @click="goTo(i)"
-              >
-                <!-- Step indicator: number / check / icon -->
-                <span
-                  v-if="mode === 'create'"
-                  class="flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-bold shrink-0 transition-colors"
-                  :class="
-                    i < stepIndex
-                      ? 'bg-primary text-primary-foreground'
-                      : stepIndex === i
-                        ? 'bg-primary/15 text-primary ring-1 ring-primary'
-                        : 'bg-muted-foreground/15 text-muted-foreground/60'
-                  "
+        <div class="flex min-h-0 flex-1">
+          <nav
+            v-if="isWide"
+            class="w-56 shrink-0 overflow-y-auto border-e border-border bg-card p-2.5"
+            :aria-label="t('library.creator.sectionsAria')"
+          >
+            <ul class="space-y-0.5">
+              <li v-for="section in sections" :key="section.id">
+                <div v-if="section.id === 'access'" class="mx-2 my-2 h-px bg-border" aria-hidden="true" />
+                <button
+                  type="button"
+                  class="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-start transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  :class="activeSection === section.id ? 'bg-primary/10' : 'hover:bg-muted'"
+                  :aria-current="activeSection === section.id ? 'true' : undefined"
+                  @click="selectSection(section.id)"
                 >
-                  <Check v-if="i < stepIndex" :size="10" />
-                  <template v-else>{{ i + 1 }}</template>
-                </span>
-                <component v-else :is="section.icon" :size="14" :class="stepIndex === i ? 'text-primary' : 'text-muted-foreground/85'" />
-
-                {{ section.label }}
-                <div v-if="stepIndex === i" class="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-5 rounded-r bg-primary" />
-              </button>
-            </div>
+                  <component
+                    :is="section.icon"
+                    :size="16"
+                    class="mt-0.5 shrink-0"
+                    :class="activeSection === section.id ? 'text-primary' : 'text-foreground'"
+                    aria-hidden="true"
+                  />
+                  <span class="min-w-0 flex-1">
+                    <span
+                      class="flex items-center gap-1.5 text-sm font-medium"
+                      :class="activeSection === section.id ? 'text-primary' : 'text-foreground'"
+                    >
+                      {{ section.label }}
+                      <span v-if="section.missing" class="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+                      <TriangleAlert v-else-if="section.invalid" :size="12" class="shrink-0 text-destructive" aria-hidden="true" />
+                    </span>
+                    <span class="mt-0.5 block truncate text-xs" :class="section.missing ? 'text-warning' : 'text-muted-foreground'">
+                      {{ section.summary }}
+                    </span>
+                  </span>
+                </button>
+              </li>
+            </ul>
           </nav>
 
-          <!-- Right content -->
-          <div class="flex flex-col flex-1 min-w-0">
-            <div class="flex-1 overflow-y-auto">
-              <component
-                :is="ActiveComponent"
-                v-bind="getSectionProps(activeId)"
-                @update:name="onSectionEvent(activeId, 'update:name', $event)"
-                @update:icon="onSectionEvent(activeId, 'update:icon', $event)"
-                @update:folders="onSectionEvent(activeId, 'update:folders', $event)"
-                @prescan="onSectionEvent(activeId, 'prescan', null)"
-                @update:organizationMode="onSectionEvent(activeId, 'update:organizationMode', $event)"
-                @update:metadataPrecedence="onSectionEvent(activeId, 'update:metadataPrecedence', $event)"
-                @update:formatPriority="onSectionEvent(activeId, 'update:formatPriority', $event)"
-                @update:allowedFormats="onSectionEvent(activeId, 'update:allowedFormats', $event)"
-                @update:excludePatterns="onSectionEvent(activeId, 'update:excludePatterns', $event)"
-                @update:coverAspectRatio="onSectionEvent(activeId, 'update:coverAspectRatio', $event)"
-                @update:readingThreshold="onSectionEvent(activeId, 'update:readingThreshold', $event)"
-                @update:markAsFinishedPercentComplete="onSectionEvent(activeId, 'update:markAsFinishedPercentComplete', $event)"
-                @update:watch="onSectionEvent(activeId, 'update:watch', $event)"
-                @update:autoScanCronExpression="onSectionEvent(activeId, 'update:autoScanCronExpression', $event)"
-                @update:fileRenameEnabled="onSectionEvent(activeId, 'update:fileRenameEnabled', $event)"
-                @update:fileWriteEnabled="onSectionEvent(activeId, 'update:fileWriteEnabled', $event)"
-                @update:fileWriteWriteCover="onSectionEvent(activeId, 'update:fileWriteWriteCover', $event)"
-                @update:fileWriteEpubEnabled="onSectionEvent(activeId, 'update:fileWriteEpubEnabled', $event)"
-                @update:fileWriteEpubMaxFileSizeMb="onSectionEvent(activeId, 'update:fileWriteEpubMaxFileSizeMb', $event)"
-                @update:fileWritePdfEnabled="onSectionEvent(activeId, 'update:fileWritePdfEnabled', $event)"
-                @update:fileWritePdfMaxFileSizeMb="onSectionEvent(activeId, 'update:fileWritePdfMaxFileSizeMb', $event)"
-                @update:fileWriteCbxEnabled="onSectionEvent(activeId, 'update:fileWriteCbxEnabled', $event)"
-                @update:fileWriteCbxMaxFileSizeMb="onSectionEvent(activeId, 'update:fileWriteCbxMaxFileSizeMb', $event)"
-                @update:fileWriteAudioEnabled="onSectionEvent(activeId, 'update:fileWriteAudioEnabled', $event)"
-                @update:fileWriteAudioMaxFileSizeMb="onSectionEvent(activeId, 'update:fileWriteAudioMaxFileSizeMb', $event)"
-              />
+          <main class="@container min-w-0 flex-1 overflow-y-auto">
+            <div v-if="initializing" class="flex h-full items-center justify-center text-muted-foreground">
+              <Loader2 class="size-5 motion-safe:animate-spin" :aria-label="t('library.creator.loadingAria')" />
             </div>
 
-            <!-- Footer -->
-            <div class="shrink-0 border-t border-border px-6 py-4">
-              <p v-if="error" class="text-xs text-destructive mb-3">{{ error }}</p>
-
-              <!-- Create mode: stepper nav -->
-              <div v-if="mode === 'create'" class="flex items-center justify-between">
+            <ul v-else-if="showSectionList" class="flex flex-col gap-2 p-3" :aria-label="t('library.creator.sectionsAria')">
+              <li v-for="section in sections" :key="section.id">
                 <button
-                  class="flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                  @click="back"
+                  type="button"
+                  class="flex w-full items-center gap-3 rounded-xl border border-border bg-card px-3 py-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  @click="selectSection(section.id)"
                 >
-                  <X v-if="isFirstStep" :size="14" />
-                  <ChevronLeft v-else :size="14" />
-                  {{ isFirstStep ? 'Cancel' : 'Back' }}
+                  <component :is="section.icon" :size="17" class="shrink-0 text-foreground" aria-hidden="true" />
+                  <span class="min-w-0 flex-1">
+                    <span class="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                      {{ section.label }}
+                      <span v-if="section.missing" class="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+                    </span>
+                    <span class="mt-0.5 block truncate text-xs" :class="section.missing ? 'text-warning' : 'text-muted-foreground'">{{
+                      section.summary
+                    }}</span>
+                  </span>
+                  <ChevronRight :size="16" class="shrink-0 text-muted-foreground rtl:rotate-180" aria-hidden="true" />
                 </button>
+              </li>
+            </ul>
 
-                <span class="text-xs text-muted-foreground"> Step {{ stepIndex + 1 }} of {{ sections.length }} </span>
-
-                <button
-                  v-if="!isLastStep"
-                  class="flex items-center gap-1.5 px-5 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-                  :disabled="!stepValid"
-                  @click="next"
-                >
-                  Next
-                  <ChevronRight :size="14" />
-                </button>
-                <button
-                  v-else
-                  class="px-5 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-                  :disabled="loading"
-                  @click="handleSave"
-                >
-                  {{ loading ? 'Creating…' : 'Create library' }}
-                </button>
+            <div v-else class="flex flex-col gap-3.5 px-4 pb-7 pt-4 sm:px-5">
+              <div
+                v-if="initializationWarning"
+                class="flex items-start gap-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs text-muted-foreground"
+                role="status"
+              >
+                <Info :size="13" class="mt-px shrink-0" aria-hidden="true" />
+                {{ t('library.creator.sheet.staleWarning') }}
               </div>
-
-              <!-- Edit mode: cancel + save -->
-              <div v-else class="flex items-center justify-end gap-3">
-                <button
-                  class="flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                  @click="emit('close')"
-                >
-                  <X :size="14" />
-                  Cancel
-                </button>
-                <button
-                  class="px-5 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-                  :disabled="loading"
-                  @click="handleSave"
-                >
-                  {{ loading ? 'Saving…' : 'Save changes' }}
-                </button>
+              <div v-if="isWide && activeEntry">
+                <h3 class="text-base font-semibold tracking-tight text-foreground">{{ activeEntry.label }}</h3>
+                <p class="mt-0.5 text-[13px] text-muted-foreground">{{ activeDescription }}</p>
               </div>
+              <p v-else-if="activeEntry" class="text-[13px] text-muted-foreground">{{ activeDescription }}</p>
+              <component :is="ActiveComponent" v-if="ActiveComponent" v-bind="activeProps" v-on="sectionListeners" />
             </div>
-          </div>
+          </main>
         </div>
+
+        <footer class="shrink-0 border-t border-border bg-card px-4 py-3 sm:px-5">
+          <p v-if="displayedError && !pendingLeave" class="mb-2.5 flex items-start gap-2 text-xs text-destructive" role="alert">
+            <TriangleAlert :size="14" class="mt-px shrink-0" aria-hidden="true" />
+            <span>{{ displayedError }}</span>
+          </p>
+
+          <div v-if="pendingLeave" class="flex flex-wrap items-center gap-2" role="group" :aria-label="t('library.creator.sheet.discardQuestion')">
+            <TriangleAlert :size="16" class="shrink-0 text-warning" aria-hidden="true" />
+            <p class="min-w-0 flex-1 text-sm text-foreground">{{ t('library.creator.sheet.discardQuestion') }}</p>
+            <button
+              ref="discardButton"
+              type="button"
+              class="h-9 rounded-md bg-destructive px-3.5 text-sm font-medium text-destructive-foreground hover:opacity-90"
+              @click="confirmLeave"
+            >
+              {{ t('library.creator.sheet.discard') }}
+            </button>
+            <button
+              type="button"
+              class="h-9 rounded-md border border-border px-3.5 text-sm font-medium text-foreground hover:bg-muted"
+              @click="cancelLeave"
+            >
+              {{ t('library.creator.sheet.keepEditing') }}
+            </button>
+          </div>
+
+          <div v-else-if="initializing" class="flex h-9 items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 class="size-4 motion-safe:animate-spin" aria-hidden="true" />
+            {{ t('library.creator.sheet.loading') }}
+          </div>
+
+          <div v-else class="flex flex-wrap items-center gap-2">
+            <button
+              v-if="createdLibrary"
+              type="button"
+              class="inline-flex h-9 items-center rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90"
+              @click="finishCreate"
+            >
+              {{ t('library.creator.sheet.done') }}
+            </button>
+            <button
+              v-else-if="creating"
+              type="button"
+              class="inline-flex h-9 items-center gap-1.5 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="loading || !requiredSetupValid"
+              @click="handleSave"
+            >
+              <Plus :size="15" aria-hidden="true" />
+              {{ loading ? t('library.creator.actions.creating') : t('library.creator.actions.createLibrary') }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="inline-flex h-9 items-center rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="loading || !isDirty"
+              @click="handleSave"
+            >
+              {{ loading ? t('library.creator.actions.saving') : t('library.creator.actions.saveChanges') }}
+            </button>
+            <button
+              v-if="!createdLibrary"
+              type="button"
+              class="inline-flex h-9 items-center rounded-md border border-border px-4 text-sm font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+              :disabled="loading"
+              @click="requestClose"
+            >
+              {{ t('common.cancel') }}
+            </button>
+
+            <p v-if="creating" class="ms-auto flex items-center gap-1.5 text-xs text-muted-foreground">
+              <CircleCheck v-if="requiredSetupValid" :size="13" class="shrink-0" aria-hidden="true" />
+              <Info v-else :size="13" class="shrink-0" aria-hidden="true" />
+              {{ createHint }}
+            </p>
+
+            <DropdownMenu v-else-if="showActionsMenu && library" @update:open="handleMenuOpen">
+              <DropdownMenuTrigger as-child>
+                <button
+                  type="button"
+                  class="ms-auto flex size-9 items-center justify-center rounded-md border border-border text-foreground transition-colors hover:bg-muted"
+                  :aria-label="t('settings.admin.libraries.moreActions', { name: library.name })"
+                >
+                  <Ellipsis :size="16" aria-hidden="true" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" side="top" class="z-80 min-w-52">
+                <DropdownMenuItem @click="runScan">
+                  <RefreshCw :size="14" aria-hidden="true" />
+                  {{ t('library.creator.sheet.scanNow') }}
+                </DropdownMenuItem>
+                <DropdownMenuItem @click="runRefreshCovers">
+                  <Images :size="14" aria-hidden="true" />
+                  {{ t('settings.admin.libraries.refreshCovers') }}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  :title="library.readOnly ? t('library.readOnly.reason') : undefined"
+                  :disabled="library.readOnly || !library.fileWriteEnabled"
+                  @click="runSyncFiles"
+                >
+                  <FileCode :size="14" aria-hidden="true" />
+                  {{ t('settings.admin.libraries.syncMetadataToFiles') }}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" @click="runRemove">
+                  <Trash2 :size="14" aria-hidden="true" />
+                  {{ t('settings.admin.libraries.deleteLibrary') }}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </footer>
       </div>
     </div>
   </Teleport>
 </template>
-
-<style scoped>
-.mobile-nav-enter-active,
-.mobile-nav-leave-active,
-.mobile-content-enter-active,
-.mobile-content-leave-active {
-  transition:
-    transform 0.2s ease,
-    opacity 0.15s ease;
-}
-.mobile-nav-enter-from {
-  transform: translateX(-100%);
-}
-.mobile-nav-leave-to {
-  transform: translateX(-100%);
-}
-.mobile-content-enter-from {
-  transform: translateX(100%);
-}
-.mobile-content-leave-to {
-  transform: translateX(100%);
-}
-</style>

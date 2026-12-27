@@ -1,57 +1,69 @@
 import {
+  IsInt,
   IsNotEmpty,
-  IsNumber,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
-  ValidationArguments,
-  ValidationOptions,
+  Validate,
   ValidatorConstraint,
-  ValidatorConstraintInterface,
-  registerDecorator,
+  type ValidationArguments,
+  type ValidatorConstraintInterface,
 } from 'class-validator';
 
-@ValidatorConstraint({ name: 'bookmarkLocation', async: false })
-class BookmarkLocationConstraint implements ValidatorConstraintInterface {
-  validate(_: unknown, args: ValidationArguments): boolean {
+/** Largest value the `page_index` integer column holds. */
+export const BOOKMARK_PAGE_INDEX_MAX = 2_147_483_647;
+
+@ValidatorConstraint({ name: 'exactlyOneBookmarkLocation', async: false })
+class ExactlyOneLocationConstraint implements ValidatorConstraintInterface {
+  validate(_value: unknown, args: ValidationArguments): boolean {
     const dto = args.object as CreateBookmarkDto;
-    return typeof dto.cfi === 'string' || typeof dto.positionSeconds === 'number';
+    return [dto.cfi, dto.page].filter((location) => location !== undefined && location !== null).length === 1;
   }
 
   defaultMessage(): string {
-    return 'Either cfi or positionSeconds must be provided';
+    return 'Provide exactly one of cfi or page';
   }
 }
 
-function HasBookmarkLocation(options?: ValidationOptions) {
-  return function (constructor: new (...args: unknown[]) => unknown) {
-    registerDecorator({
-      name: 'bookmarkLocation',
-      target: constructor,
-      propertyName: '',
-      options,
-      constraints: [],
-      validator: BookmarkLocationConstraint,
-    });
-  };
+@ValidatorConstraint({ name: 'pageRequiresBookFile', async: false })
+class PageRequiresBookFileConstraint implements ValidatorConstraintInterface {
+  validate(_value: unknown, args: ValidationArguments): boolean {
+    const dto = args.object as CreateBookmarkDto;
+    return dto.page == null || dto.bookFileId != null;
+  }
+
+  defaultMessage(): string {
+    return 'bookFileId is required for page bookmarks';
+  }
 }
 
-@HasBookmarkLocation()
 export class CreateBookmarkDto {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  bookFileId?: number;
+
   @IsOptional()
   @IsString()
   @IsNotEmpty()
   @MaxLength(2000)
   cfi?: string;
 
+  /** Zero-based page index of a PDF; needs `bookFileId`. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(BOOKMARK_PAGE_INDEX_MAX)
+  page?: number;
+
+  // Anchored to an always-present property so the class-level checks run even when cfi/page are
+  // absent (an @IsOptional property short-circuits its own validators).
+  @Validate(ExactlyOneLocationConstraint)
+  @Validate(PageRequiresBookFileConstraint)
   @IsString()
   @IsNotEmpty()
   @MaxLength(500)
   title!: string;
-
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  positionSeconds?: number;
 }

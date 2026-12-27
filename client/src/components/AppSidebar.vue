@@ -1,495 +1,320 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
+import { computed, defineAsyncComponent, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
-import * as Icons from 'lucide-vue-next'
-import { VueDraggable } from 'vue-draggable-plus'
-import {
-  Sidebar,
-  SidebarContent,
-  SidebarFooter,
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarHeader,
-  SidebarMenu,
-  SidebarRail,
-  SidebarSeparator,
-  useSidebar,
-} from '@/components/ui/sidebar'
-import SidebarNavItem from '@/components/sidebar/SidebarNavItem.vue'
-import SidebarSectionHeader from '@/components/sidebar/SidebarSectionHeader.vue'
-import { useLibraries } from '@/features/library/composables/useLibraries'
-import { useSmartScopes } from '@/features/smart-scope/composables/useSmartScopes'
-import { useCollections } from '@/features/collection/composables/useCollections'
-import { usePermissions } from '@/features/auth/composables/usePermissions'
-import { useScanProgress, getSocket } from '@/features/scanner/composables/useScanProgress'
-import { useLibraryUploadEvents } from '@/features/library/composables/useLibraryUploadEvents'
-import { useDraggableOrder } from '@/composables/useDraggableOrder'
 import type { Library } from '@bookorbit/types'
+import { formatCompactNumber } from '@/i18n/formatters'
+import { Sidebar, SidebarContent, SidebarHeader, SidebarRail, SidebarSeparator, SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
+import BrandMark from '@/components/BrandMark.vue'
+import BrandWordmark from '@/components/BrandWordmark.vue'
+import SidebarZone from '@/components/sidebar/SidebarZone.vue'
+import SidebarNavItem from '@/components/sidebar/SidebarNavItem.vue'
+import SidebarBadge from '@/components/sidebar/SidebarBadge.vue'
+import SidebarEntitySection from '@/components/sidebar/SidebarEntitySection.vue'
+import SidebarSectionPopover from '@/components/sidebar/SidebarSectionPopover.vue'
+import SidebarFooterBar from '@/components/sidebar/SidebarFooterBar.vue'
+import SidebarDock from '@/components/sidebar/SidebarDock.vue'
+import SidebarSearchItem from '@/components/sidebar/SidebarSearchItem.vue'
+import SidebarIconRow from '@/components/sidebar/SidebarIconRow.vue'
+import SidebarCustomizer, { type SidebarCustomizeGroup } from '@/components/sidebar/SidebarCustomizer.vue'
+import SidebarCustomizeBar from '@/components/sidebar/SidebarCustomizeBar.vue'
+import { groupRuns } from '@/components/sidebar/sidebar-layout'
+import { useSidebarDataSync } from '@/composables/useSidebarDataSync'
+import { useSidebarNav, type SidebarNavZone } from '@/composables/useSidebarNav'
+import { followJobsSummary } from '@/features/jobs/composables/useJobsSummary'
+import { useSidebarLayout } from '@/composables/useSidebarLayout'
+import { useSidebarCustomizeMode } from '@/composables/useSidebarCustomizeMode'
+import { useSidebarSections, type SidebarListKind, type SidebarSection } from '@/composables/useSidebarSections'
+import { useSidebarLibraryActivity } from '@/composables/useSidebarLibraryActivity'
+import { useLibraryCreationRedirect } from '@/features/library/composables/useLibraryCreationRedirect'
 import CreateSmartScopeDialog from '@/features/smart-scope/components/CreateSmartScopeDialog.vue'
 import CreateCollectionDialog from '@/features/collection/components/CreateCollectionDialog.vue'
-import LibraryCreatorModal from '@/features/library/components/LibraryCreatorModal.vue'
-import { useLibraryCreationRedirect } from '@/features/library/composables/useLibraryCreationRedirect'
-import { useThemeStore } from '@/stores/theme'
-import { useAppInfo } from '@/features/settings/composables/useAppInfo'
-import { buildSidebarVersionUi } from '@/components/sidebar/versionUi'
+import SettingsSidebar from '@/features/settings/components/SettingsSidebar.vue'
 
-function resolveIcon(name: string | null | undefined, fallback: Component): Component {
-  if (name && name in Icons) return (Icons as Record<string, unknown>)[name] as Component
-  return fallback
-}
+// Only opened to create a library, so it stays out of every page's first load.
+const LibraryCreatorModal = defineAsyncComponent(() => import('@/features/library/components/LibraryCreatorModal.vue'))
+const ImportSmartScopeDialog = defineAsyncComponent(() => import('@/features/smart-scope/components/ImportSmartScopeDialog.vue'))
 
-function useSidebarSection(key: string) {
-  const isOpen = ref(localStorage.getItem(`bookorbit:sidebar:${key}`) !== 'false')
-  function toggle() {
-    isOpen.value = !isOpen.value
-    localStorage.setItem(`bookorbit:sidebar:${key}`, String(isOpen.value))
-  }
-  return { isOpen, toggle }
-}
-
-const router = useRouter()
+const { t } = useI18n()
 const route = useRoute()
-const { isMobile, setOpenMobile } = useSidebar()
-const { libraries, fetchLibraries, refreshLibraries, reorderLibraries } = useLibraries()
-const { smartScopes, fetchSmartScopes, reorderSmartScopes } = useSmartScopes()
-const { collections, fetchCollections, reorderCollections } = useCollections()
-const { hasPermission } = usePermissions()
-const { subscribeLibrary, getProgress, progressMap } = useScanProgress()
-const { handleLibraryCreated } = useLibraryCreationRedirect()
-const themeStore = useThemeStore()
-const { version, updateAvailable, latestVersion, loadAppInfo } = useAppInfo()
+const router = useRouter()
+const { state, isMobile, openMobile, setOpen, setOpenMobile } = useSidebar()
+const { outstandingRequestTotal } = useSidebarDataSync()
+const { zones, jobsAllowed } = useSidebarNav(() => outstandingRequestTotal.value)
 
-const iconRadiusClass = computed(() => (themeStore.radius === 'sharp' ? 'rounded-none' : 'rounded-full'))
-const versionUi = computed(() => {
-  return buildSidebarVersionUi(version.value, updateAvailable.value, latestVersion.value)
-})
-
-const refreshedFor = new Set<number>()
-watch(progressMap, (map) => {
-  for (const [libraryId, event] of map.entries()) {
-    if (event.status === 'completed' && !refreshedFor.has(libraryId)) {
-      refreshedFor.add(libraryId)
-      refreshLibraries()
-      setTimeout(() => refreshedFor.delete(libraryId), 5000)
+// Followed while the viewer may see jobs at all, even with the Jobs row hidden: it comes back with work waiting.
+let stopJobsSummary: (() => void) | null = null
+watch(
+  jobsAllowed,
+  (allowed) => {
+    if (allowed && !stopJobsSummary) stopJobsSummary = followJobsSummary()
+    if (!allowed && stopJobsSummary) {
+      stopJobsSummary()
+      stopJobsSummary = null
     }
-  }
-})
-const { onLibraryUploadCompleted } = useLibraryUploadEvents()
+  },
+  { immediate: true },
+)
+onScopeDispose(() => stopJobsSummary?.())
+const { sections } = useSidebarSections()
+const { subscribe: subscribeLibraryActivity } = useSidebarLibraryActivity()
+const { handleLibraryCreated } = useLibraryCreationRedirect()
+const { layout, isHidden, arrangeRows, visibleRows, arrangeGroups, groupStyle } = useSidebarLayout()
+const { isCustomizing, stopCustomizing } = useSidebarCustomizeMode()
 
-const createSmartScopeOpen = ref(false)
-const createCollectionOpen = ref(false)
-const createLibraryOpen = ref(false)
+const isRail = computed(() => state.value === 'collapsed' && !isMobile.value)
+const isSettingsRoute = computed(() => typeof route.name === 'string' && route.name.startsWith('settings-'))
 
-const { isOpen: librariesOpen, toggle: toggleLibraries } = useSidebarSection('libraries')
-const { isOpen: smartScopesOpen, toggle: toggleSmartScopes } = useSidebarSection('smart-scopes')
-const { isOpen: collectionsOpen, toggle: toggleCollections } = useSidebarSection('collections')
+type SidebarBlock = { kind: 'nav'; id: string; zone: SidebarNavZone } | { kind: 'list'; id: string; section: SidebarSection }
 
-const isReorderingLibraries = ref(false)
-const isReorderingSmartScopes = ref(false)
-const isReorderingCollections = ref(false)
+/** Fixed destinations stay pinned on top: they are a known height, so nothing the user moves can push them off the first screenful. */
+const primaryZone = computed(() => zones.value.find((zone) => zone.id === 'primary') ?? null)
+const primaryEntries = computed(() => (primaryZone.value ? visibleRows('primary', primaryZone.value.entries) : []))
+/** The rail is already an icon column, so the icon row only applies to the expanded sidebar. */
+const showPrimaryIcons = computed(() => layout.primaryStyle === 'icons' && !isRail.value && primaryEntries.value.length > 0)
 
-const {
-  localItems: localLibraries,
-  onDragStart: onLibraryDragStart,
-  onDragEnd: onLibraryDragEnd,
-} = useDraggableOrder({ source: libraries, persist: reorderLibraries })
-
-const {
-  localItems: localSmartScopes,
-  onDragStart: onSmartScopeDragStart,
-  onDragEnd: onSmartScopeDragEnd,
-} = useDraggableOrder({ source: smartScopes, persist: reorderSmartScopes })
-
-const {
-  localItems: localCollections,
-  onDragStart: onCollectionDragStart,
-  onDragEnd: onCollectionDragEnd,
-} = useDraggableOrder({ source: collections, persist: reorderCollections })
-
-const isDashboardActive = computed(() => route.name === 'dashboard')
-const isAuthorsActive = computed(() => route.name === 'authors' || route.name === 'author-detail')
-const isSeriesActive = computed(() => route.name === 'series' || route.name === 'series-detail')
-const isToolsActive = computed(() => typeof route.name === 'string' && route.name.startsWith('tools-'))
-
-const activeLibraryId = computed(() => {
-  const id = route.params.id
-  return route.name === 'library' && id ? Number(id) : null
-})
-
-const activeSmartScopeId = computed(() => {
-  const id = route.params.id
-  return route.name === 'smartScope' && id ? Number(id) : null
-})
-
-const activeCollectionId = computed(() => {
-  const id = route.params.id
-  return route.name === 'collection' && id ? Number(id) : null
-})
-
-function scanPct(libraryId: number): number {
-  const p = getProgress(libraryId)
-  if (!p || p.total === 0) return 0
-  return Math.floor((p.processed / p.total) * 100)
+function showGroupIcons(groupId: string): boolean {
+  return groupStyle(groupId) === 'icons' && !isRail.value
 }
 
-function navigateFromSidebar(to: { name: string; params?: Record<string, string | number> }) {
-  void router.push(to)
+/** Every movable group in the user's order, hidden ones included. */
+const arrangedBlocks = computed<SidebarBlock[]>(() =>
+  arrangeGroups<SidebarBlock>([
+    ...zones.value.filter((zone) => zone.id !== 'primary').map((zone) => ({ kind: 'nav' as const, id: zone.id, zone })),
+    ...sections.value.map((section) => ({ kind: 'list' as const, id: section.id, section })),
+  ]),
+)
+
+const runs = computed(() =>
+  groupRuns(
+    arrangedBlocks.value
+      .filter((block) => !isHidden(block.id))
+      .map((block): SidebarBlock =>
+        block.kind === 'nav' ? { ...block, zone: { ...block.zone, entries: visibleRows(block.id, block.zone.entries) } } : block,
+      )
+      .filter((block) => block.kind === 'list' || block.zone.entries.length > 0),
+  ).map((run) => ({ ...run, key: run.blocks.map((block) => block.id).join(',') })),
+)
+
+const customizePrimaryEntries = computed(() => (primaryZone.value ? arrangeRows('primary', primaryZone.value.entries) : []))
+const customizeGroups = computed<SidebarCustomizeGroup[]>(() =>
+  arrangedBlocks.value.map((block) =>
+    block.kind === 'nav'
+      ? {
+          id: block.id,
+          kind: 'nav',
+          label: block.zone.labelKey ? t(block.zone.labelKey) : '',
+          count: null,
+          entries: arrangeRows(block.id, block.zone.entries),
+        }
+      : { id: block.id, kind: 'list', label: block.section.props.label, count: block.section.props.items.length, entries: [] },
+  ),
+)
+
+/** Editing needs the full-width list, so the rail opens for it and folds back afterwards. */
+let collapseAfterCustomizing = false
+watch(isCustomizing, (customizing) => {
+  if (customizing) {
+    if (isMobile.value) setOpenMobile(true)
+    else if (state.value === 'collapsed') {
+      collapseAfterCustomizing = true
+      setOpen(true)
+    }
+    return
+  }
+  if (collapseAfterCustomizing) {
+    collapseAfterCustomizing = false
+    if (!isMobile.value) setOpen(false)
+  }
+})
+
+watch(isSettingsRoute, (settings) => {
+  if (settings) stopCustomizing()
+})
+
+watch(openMobile, (open) => {
+  if (!open && isMobile.value) stopCustomizing()
+})
+
+function handleNavigate() {
   if (isMobile.value) setOpenMobile(false)
 }
 
-async function onLibrarySaved(library: Library) {
-  createLibraryOpen.value = false
-  subscribeLibrary(library.id)
-  await handleLibraryCreated(library)
+const openCreateDialog = ref<SidebarListKind | null>(null)
+const importSmartScopeTrigger = shallowRef<HTMLButtonElement | null>(null)
+
+function handleAdd(section: SidebarSection) {
+  openCreateDialog.value = section.kind
 }
 
-onMounted(async () => {
-  getSocket()
-  await fetchLibraries()
-  for (const lib of libraries.value) {
-    subscribeLibrary(lib.id)
-  }
-  fetchSmartScopes()
-  fetchCollections()
-  loadAppInfo()
-})
+function closeCreateDialog() {
+  openCreateDialog.value = null
+}
 
-const stopLibraryUploadListener = onLibraryUploadCompleted((event) => {
-  if (event.uploadedCount > 0) {
-    refreshLibraries()
-  }
-})
+function openSmartScopeImport(trigger: HTMLButtonElement) {
+  importSmartScopeTrigger.value = trigger
+}
 
-onUnmounted(() => stopLibraryUploadListener())
+function closeSmartScopeImport() {
+  importSmartScopeTrigger.value = null
+}
+
+function openImportedSmartScope(id: number) {
+  closeSmartScopeImport()
+  handleNavigate()
+  void router.push({ name: 'smartScope', params: { id } })
+}
+
+async function onLibrarySaved(library: Library) {
+  closeCreateDialog()
+  subscribeLibraryActivity(library)
+  await handleLibraryCreated(library)
+}
 </script>
 
 <template>
-  <CreateSmartScopeDialog :open="createSmartScopeOpen" @close="createSmartScopeOpen = false" />
-  <CreateCollectionDialog :open="createCollectionOpen" @close="createCollectionOpen = false" />
-  <LibraryCreatorModal v-if="createLibraryOpen" @close="createLibraryOpen = false" @saved="onLibrarySaved" />
+  <CreateSmartScopeDialog :open="openCreateDialog === 'smartScope'" @close="closeCreateDialog" />
+  <ImportSmartScopeDialog
+    v-if="importSmartScopeTrigger"
+    :return-focus-to="importSmartScopeTrigger"
+    @close="closeSmartScopeImport"
+    @imported="openImportedSmartScope"
+  />
+  <CreateCollectionDialog :open="openCreateDialog === 'collection'" @close="closeCreateDialog" />
+  <LibraryCreatorModal v-if="openCreateDialog === 'library'" @close="closeCreateDialog" @saved="onLibrarySaved" />
 
-  <Sidebar variant="floating" collapsible="icon" style="--sidebar-border: color-mix(in oklch, var(--primary) 18%, transparent)">
-    <SidebarHeader class="border-b border-sidebar-border/80 bg-linear-to-b from-primary/10 via-primary/4 to-transparent rounded-t-xl">
-      <div
-        class="flex items-center gap-2.5 px-1.5 py-1.5 group-data-[collapsible=icon]:gap-0 group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:justify-center"
-      >
-        <!-- Logo mark -->
-        <div
-          class="flex h-8.5 w-8.5 shrink-0 items-center justify-center shadow-sm ring-1 ring-black/5 dark:ring-white/10"
-          :class="iconRadiusClass"
-          style="background: linear-gradient(135deg, var(--primary) 0%, color-mix(in oklch, var(--primary) 75%, transparent) 100%)"
+  <Sidebar variant="floating" collapsible="icon">
+    <!-- px-4 puts the logo on the same left edge as the nav row icons (group px-2 + row px-2). -->
+    <SidebarHeader class="border-b border-sidebar-border px-4 py-2.5 group-data-[collapsible=icon]:px-2">
+      <div class="flex min-w-0 items-center gap-1.5 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:gap-1.5">
+        <RouterLink
+          to="/"
+          class="flex h-9 min-w-0 flex-1 items-center gap-3 rounded-(--shell-radius) outline-hidden group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:gap-0 focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+          :aria-label="t('components.sidebar.dashboard')"
+          @click="handleNavigate"
         >
-          <Icons.Orbit class="h-5 w-5 text-primary-foreground" />
-        </div>
-        <!-- Brand name -->
-        <div class="flex flex-col leading-none group-data-[collapsible=icon]:hidden">
-          <span class="text-lg font-serif font-semibold text-sidebar-foreground leading-tight tracking-tight">
-            Book<span class="text-primary"> Orbit</span>
-          </span>
-          <span class="mt-0.5 text-[10px] uppercase tracking-[0.16em] text-sidebar-foreground/65">Your Reading Space</span>
-        </div>
+          <BrandWordmark :height="16.5" class="shrink-0 text-sidebar-foreground group-data-[collapsible=icon]:hidden" />
+          <BrandMark :size="28" class="hidden shrink-0 text-sidebar-foreground group-data-[collapsible=icon]:block" />
+        </RouterLink>
+        <SidebarTrigger
+          v-if="!isMobile"
+          class="-me-1.5 size-7 shrink-0 rounded-md text-sidebar-foreground hover:bg-(--shell-accent-wash) group-data-[collapsible=icon]:me-0"
+        />
       </div>
     </SidebarHeader>
 
     <SidebarContent>
-      <!-- Dashboard / Book Dock / Authors -->
-      <SidebarGroup>
-        <SidebarGroupContent>
-          <SidebarMenu class="gap-0">
-            <SidebarNavItem
-              :is-active="isDashboardActive"
-              tooltip="Dashboard"
-              :icon="Icons.LayoutDashboard"
-              label="Dashboard"
-              @click="navigateFromSidebar({ name: 'dashboard' })"
-            />
-            <SidebarNavItem
-              :is-active="isAuthorsActive"
-              tooltip="Authors"
-              :icon="Icons.Users"
-              label="Authors"
-              @click="navigateFromSidebar({ name: 'authors' })"
-            />
-            <SidebarNavItem
-              :is-active="isSeriesActive"
-              tooltip="Series"
-              :icon="Icons.Library"
-              label="Series"
-              @click="navigateFromSidebar({ name: 'series' })"
-            />
-            <SidebarNavItem
-              v-if="hasPermission('manage_libraries')"
-              :is-active="isToolsActive"
-              tooltip="Tools"
-              :icon="Icons.Wrench"
-              label="Tools"
-              @click="navigateFromSidebar({ name: 'tools-entity-manager' })"
-            />
-          </SidebarMenu>
-        </SidebarGroupContent>
-      </SidebarGroup>
+      <!-- Settings takes over the sidebar rather than adding a second one next to it. -->
+      <SettingsSidebar v-if="isSettingsRoute" :is-rail="isRail" />
 
-      <SidebarSeparator />
+      <SidebarCustomizer v-else-if="isCustomizing" :primary-entries="customizePrimaryEntries" :groups="customizeGroups" />
 
-      <!-- Libraries -->
-      <SidebarGroup>
-        <SidebarSectionHeader
-          data-tour="sidebar-libraries"
-          label="Libraries"
-          :is-open="librariesOpen"
-          :collapsed-count="libraries.length"
-          :can-add="hasPermission('manage_libraries')"
-          add-title="New Library"
-          :can-reorder="hasPermission('manage_libraries')"
-          :is-reordering="isReorderingLibraries"
-          @toggle="toggleLibraries"
-          @add="createLibraryOpen = true"
-          @toggle-reorder="isReorderingLibraries = !isReorderingLibraries"
-        />
-        <Transition name="section">
-          <div v-if="librariesOpen">
-            <SidebarGroupContent>
-              <VueDraggable
-                v-model="localLibraries"
-                tag="ul"
-                :animation="150"
-                handle=".drag-handle"
-                :disabled="!isReorderingLibraries"
-                class="contents"
-                @start="onLibraryDragStart"
-                @end="onLibraryDragEnd"
+      <template v-else>
+        <SidebarZone v-if="primaryZone" :label="null" :always-open="isRail">
+          <SidebarSearchItem :framed="showPrimaryIcons" />
+          <SidebarIconRow v-if="showPrimaryIcons" class="pt-1.5" :entries="primaryEntries" @navigate="handleNavigate" />
+          <template v-else>
+            <SidebarNavItem
+              v-for="entry in primaryEntries"
+              :key="entry.id"
+              :is-active="entry.isActive"
+              :tooltip="entry.badge?.label ?? entry.label"
+              :signal="entry.signal"
+              :to="entry.to"
+              :icon="entry.icon"
+              :label="entry.label"
+              :data-tour="entry.tourId"
+              @navigate="handleNavigate"
+            >
+              <template #badge>
+                <SidebarBadge v-if="entry.badge !== null" :tone="entry.badge.tone" :label="entry.badge.label">{{
+                  formatCompactNumber(entry.badge.value)
+                }}</SidebarBadge>
+              </template>
+            </SidebarNavItem>
+          </template>
+        </SidebarZone>
+
+        <!-- Groups follow in the user's order. A separator sits wherever nav groups meet list
+             sections; the pinned top group counts as nav. -->
+        <template v-for="(run, runIndex) in runs" :key="run.key">
+          <SidebarSeparator v-if="runIndex > 0 || run.kind === 'list'" />
+
+          <template v-if="run.kind === 'nav'">
+            <template v-for="block in run.blocks" :key="block.id">
+              <SidebarZone
+                v-if="block.kind === 'nav'"
+                :label="block.zone.labelKey ? t(block.zone.labelKey) : null"
+                :section-id="block.zone.sectionId ?? undefined"
+                :always-open="isRail"
               >
-                <SidebarNavItem
-                  v-for="lib in localLibraries"
-                  :key="lib.id"
-                  :is-active="activeLibraryId === lib.id"
-                  :tooltip="getProgress(lib.id)?.status === 'running' ? `${lib.name} - Scanning ${scanPct(lib.id)}%` : lib.name"
-                  :icon="resolveIcon(lib.icon, Icons.BookCopy)"
-                  :icon-class="''"
-                  :label="lib.name"
-                  @click="navigateFromSidebar({ name: 'library', params: { id: lib.id } })"
-                >
-                  <template #badge>
-                    <span
-                      v-if="getProgress(lib.id)?.status === 'running'"
-                      class="ml-auto shrink-0 rounded-md bg-primary/20 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-primary group-data-[collapsible=icon]:hidden"
-                    >
-                      {{ scanPct(lib.id) }}%
-                    </span>
-                    <span
-                      v-else-if="lib.bookCount !== undefined"
-                      class="ml-auto shrink-0 rounded-md bg-sidebar-foreground/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-sidebar-foreground/80 transition-colors group-data-[active=true]/item:bg-primary/20 group-data-[active=true]/item:text-primary group-data-[collapsible=icon]:hidden"
-                    >
-                      {{ lib.bookCount.toLocaleString() }}
-                    </span>
-                    <Icons.GripVertical
-                      v-if="isReorderingLibraries"
-                      class="drag-handle ml-1 h-3.5 w-3.5 shrink-0 cursor-grab text-primary/60 group-data-[collapsible=icon]:hidden"
-                      @click.stop
-                    />
-                  </template>
-                  <template #extra>
-                    <Transition name="scan-progress">
-                      <div v-if="getProgress(lib.id)?.status === 'running'" class="px-2 pb-1.5 group-data-[collapsible=icon]:hidden">
-                        <div class="h-0.5 w-full rounded-full bg-sidebar-foreground/10 overflow-hidden">
-                          <div
-                            class="h-full rounded-full bg-primary"
-                            :style="{
-                              width: getProgress(lib.id)!.total > 0 ? `${scanPct(lib.id)}%` : '30%',
-                              animation: 'none',
-                            }"
-                          />
-                        </div>
-                        <p class="mt-0.5 text-[10px] text-sidebar-foreground/45">
-                          {{ getProgress(lib.id)!.processed.toLocaleString() }} / {{ getProgress(lib.id)!.total.toLocaleString() }} books
-                        </p>
-                      </div>
-                    </Transition>
-                  </template>
-                </SidebarNavItem>
-              </VueDraggable>
-            </SidebarGroupContent>
-          </div>
-        </Transition>
-      </SidebarGroup>
+                <SidebarIconRow v-if="showGroupIcons(block.id)" class="pt-0.5" :entries="block.zone.entries" @navigate="handleNavigate" />
+                <template v-else>
+                  <SidebarNavItem
+                    v-for="entry in block.zone.entries"
+                    :key="entry.id"
+                    :is-active="entry.isActive"
+                    :tooltip="entry.badge?.label ?? entry.label"
+                    :signal="entry.signal"
+                    :to="entry.to"
+                    :icon="entry.icon"
+                    :label="entry.label"
+                    :data-tour="entry.tourId"
+                    @navigate="handleNavigate"
+                  >
+                    <template #badge>
+                      <SidebarBadge v-if="entry.badge !== null" :tone="entry.badge.tone" :label="entry.badge.label">{{
+                        formatCompactNumber(entry.badge.value)
+                      }}</SidebarBadge>
+                    </template>
+                  </SidebarNavItem>
+                </template>
+              </SidebarZone>
+            </template>
+          </template>
 
-      <SidebarSeparator />
-
-      <!-- SmartScopes -->
-      <SidebarGroup>
-        <SidebarSectionHeader
-          data-tour="sidebar-smartScopes"
-          label="Smart Scopes"
-          :is-open="smartScopesOpen"
-          :collapsed-count="smartScopes.length"
-          :can-add="true"
-          add-title="New Smart Scope"
-          :can-reorder="smartScopes.length > 1"
-          :is-reordering="isReorderingSmartScopes"
-          @toggle="toggleSmartScopes"
-          @add="createSmartScopeOpen = true"
-          @toggle-reorder="isReorderingSmartScopes = !isReorderingSmartScopes"
-        />
-        <Transition name="section">
-          <div v-if="smartScopesOpen">
-            <SidebarGroupContent>
-              <VueDraggable
-                v-model="localSmartScopes"
-                tag="ul"
-                :animation="150"
-                handle=".drag-handle"
-                :disabled="!isReorderingSmartScopes"
-                class="contents"
-                @start="onSmartScopeDragStart"
-                @end="onSmartScopeDragEnd"
+          <div v-else-if="isRail" class="flex flex-col items-center gap-1 px-2">
+            <template v-for="block in run.blocks" :key="block.id">
+              <SidebarSectionPopover
+                v-if="block.kind === 'list'"
+                :label="block.section.props.label"
+                :icon="block.section.icon"
+                :count="block.section.props.items.length"
               >
-                <SidebarNavItem
-                  v-for="smartScope in localSmartScopes"
-                  :key="smartScope.id"
-                  :is-active="activeSmartScopeId === smartScope.id"
-                  :tooltip="smartScope.name"
-                  :icon="resolveIcon(smartScope.icon, Icons.Aperture)"
-                  :label="smartScope.name"
-                  @click="navigateFromSidebar({ name: 'smartScope', params: { id: smartScope.id } })"
-                >
-                  <template #badge>
-                    <span
-                      v-if="smartScope.bookCount != null && smartScope.bookCount > 0"
-                      class="ml-auto shrink-0 rounded-md bg-sidebar-foreground/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-sidebar-foreground/80 transition-colors group-data-[active=true]/item:bg-primary/20 group-data-[active=true]/item:text-primary group-data-[collapsible=icon]:hidden"
-                    >
-                      {{ smartScope.bookCount.toLocaleString() }}
-                    </span>
-                    <Icons.GripVertical
-                      v-if="isReorderingSmartScopes"
-                      class="drag-handle ml-1 h-3.5 w-3.5 shrink-0 cursor-grab text-primary/60 group-data-[collapsible=icon]:hidden"
-                      @click.stop
-                    />
-                  </template>
-                </SidebarNavItem>
-              </VueDraggable>
-              <div v-if="localSmartScopes.length === 0">
-                <span class="px-2 py-1 text-[11px] text-sidebar-foreground/40 group-data-[collapsible=icon]:hidden">No Smart Scopes yet</span>
-              </div>
-            </SidebarGroupContent>
+                <SidebarEntitySection
+                  v-bind="block.section.props"
+                  always-open
+                  @add="handleAdd(block.section)"
+                  @import="openSmartScopeImport"
+                  @navigate="handleNavigate"
+                />
+              </SidebarSectionPopover>
+            </template>
           </div>
-        </Transition>
-      </SidebarGroup>
 
-      <SidebarSeparator />
-
-      <!-- Collections -->
-      <SidebarGroup>
-        <SidebarSectionHeader
-          data-tour="sidebar-collections"
-          label="Collections"
-          :is-open="collectionsOpen"
-          :collapsed-count="collections.length"
-          :can-add="true"
-          add-title="New Collection"
-          :can-reorder="collections.length > 1"
-          :is-reordering="isReorderingCollections"
-          @toggle="toggleCollections"
-          @add="createCollectionOpen = true"
-          @toggle-reorder="isReorderingCollections = !isReorderingCollections"
-        />
-        <Transition name="section">
-          <div v-if="collectionsOpen">
-            <SidebarGroupContent>
-              <VueDraggable
-                v-model="localCollections"
-                tag="ul"
-                :animation="150"
-                handle=".drag-handle"
-                :disabled="!isReorderingCollections"
-                class="contents"
-                @start="onCollectionDragStart"
-                @end="onCollectionDragEnd"
-              >
-                <SidebarNavItem
-                  v-for="collection in localCollections"
-                  :key="collection.id"
-                  :is-active="activeCollectionId === collection.id"
-                  :tooltip="collection.name"
-                  :icon="resolveIcon(collection.icon, Icons.FolderOpen)"
-                  :label="collection.name"
-                  @click="navigateFromSidebar({ name: 'collection', params: { id: collection.id } })"
-                >
-                  <template #badge>
-                    <span
-                      v-if="collection.bookCount > 0"
-                      class="ml-auto shrink-0 rounded-md bg-sidebar-foreground/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-sidebar-foreground/80 transition-colors group-data-[active=true]/item:bg-primary/20 group-data-[active=true]/item:text-primary group-data-[collapsible=icon]:hidden"
-                    >
-                      {{ collection.bookCount.toLocaleString() }}
-                    </span>
-                    <Icons.GripVertical
-                      v-if="isReorderingCollections"
-                      class="drag-handle ml-1 h-3.5 w-3.5 shrink-0 cursor-grab text-primary/60 group-data-[collapsible=icon]:hidden"
-                      @click.stop
-                    />
-                  </template>
-                </SidebarNavItem>
-              </VueDraggable>
-              <div v-if="localCollections.length === 0">
-                <span class="px-2 py-1 text-[11px] text-sidebar-foreground/40 group-data-[collapsible=icon]:hidden">No collections yet</span>
-              </div>
-            </SidebarGroupContent>
-          </div>
-        </Transition>
-      </SidebarGroup>
+          <template v-else>
+            <template v-for="block in run.blocks" :key="block.id">
+              <SidebarEntitySection
+                v-if="block.kind === 'list'"
+                v-bind="block.section.props"
+                :tour-id="block.section.tourId"
+                :can-reorder="block.section.canReorder"
+                :persist-order="block.section.persistOrder"
+                :activity="block.section.activity"
+                @add="handleAdd(block.section)"
+                @import="openSmartScopeImport"
+                @navigate="handleNavigate"
+              />
+            </template>
+          </template>
+        </template>
+      </template>
     </SidebarContent>
 
-    <SidebarFooter v-if="versionUi.currentLabel" class="border-t border-sidebar-border/60">
-      <div class="px-2 py-2 group-data-[collapsible=icon]:hidden">
-        <div class="flex flex-wrap items-center justify-center gap-2 text-center text-[12px] font-medium leading-none text-sidebar-foreground/80">
-          <a
-            v-if="versionUi.currentHref"
-            :href="versionUi.currentHref"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="transition-colors hover:text-sidebar-foreground"
-          >
-            {{ versionUi.currentLabel }}
-          </a>
-          <span v-else>{{ versionUi.currentLabel }}</span>
-
-          <span v-if="versionUi.showLatest" class="text-sidebar-foreground/45">•</span>
-
-          <a
-            v-if="versionUi.showLatest"
-            :href="versionUi.latestHref"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="font-semibold text-primary transition-colors hover:text-primary/85"
-          >
-            Latest {{ versionUi.latestLabel }}
-          </a>
-        </div>
-      </div>
-    </SidebarFooter>
+    <SidebarCustomizeBar v-if="isCustomizing && !isSettingsRoute" />
+    <SidebarDock v-else :is-rail="isRail" :is-mobile="isMobile" @navigate="handleNavigate" />
+    <SidebarFooterBar v-if="!isSettingsRoute" :is-rail="isRail" @navigate="handleNavigate" />
 
     <SidebarRail />
   </Sidebar>
 </template>
-
-<style scoped>
-.scan-progress-enter-active {
-  transition:
-    opacity 0.25s ease,
-    max-height 0.25s ease;
-}
-.scan-progress-leave-active {
-  transition:
-    opacity 0.35s ease,
-    max-height 0.35s ease;
-}
-.scan-progress-enter-from,
-.scan-progress-leave-to {
-  opacity: 0;
-  max-height: 0;
-}
-.scan-progress-enter-to,
-.scan-progress-leave-from {
-  opacity: 1;
-  max-height: 2.5rem;
-}
-</style>

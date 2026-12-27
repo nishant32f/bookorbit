@@ -1,3 +1,4 @@
+import { Readable } from 'stream';
 import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { EmailSendOrchestrator } from './email-send-orchestrator.service';
@@ -12,6 +13,7 @@ import { EmailSendLogService } from './email-send-log.service';
 import { EmailTransportService } from './email-transport.service';
 import { EmailBookAccessService } from './email-book-access.service';
 import { NotificationService } from '../notification/notification.service';
+import { BookService } from '../book/book.service';
 import type { RequestUser } from '../../common/types/request-user';
 import type { SendBookDto } from './dto/send-book.dto';
 import * as fs from 'fs';
@@ -29,6 +31,7 @@ describe('EmailSendOrchestrator', () => {
   let sendLogService: EmailSendLogService;
   let transportService: EmailTransportService;
   let bookAccessService: EmailBookAccessService;
+  let bookService: BookService;
   let templateService: EmailTemplateService;
 
   const mockUser: RequestUser = {
@@ -71,6 +74,12 @@ describe('EmailSendOrchestrator', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         EmailSendOrchestrator,
+        {
+          provide: BookService,
+          useValue: {
+            resolveSelectionToIds: vi.fn().mockImplementation((dto: SendBookDto) => Promise.resolve(dto.bookIds ?? [])),
+          },
+        },
         {
           provide: EmailProviderResolver,
           useValue: { resolve: vi.fn().mockResolvedValue(mockProvider) },
@@ -137,9 +146,10 @@ describe('EmailSendOrchestrator', () => {
     sendLogService = module.get<EmailSendLogService>(EmailSendLogService);
     transportService = module.get<EmailTransportService>(EmailTransportService);
     bookAccessService = module.get<EmailBookAccessService>(EmailBookAccessService);
+    bookService = module.get<BookService>(BookService);
     templateService = module.get<EmailTemplateService>(EmailTemplateService);
 
-    (fs.createReadStream as vi.Mock).mockReturnValue('mock-stream');
+    (fs.createReadStream as vi.Mock).mockImplementation(() => Readable.from([]));
   });
 
   describe('send', () => {
@@ -152,6 +162,20 @@ describe('EmailSendOrchestrator', () => {
       expect(sendLogService.create).toHaveBeenCalled();
       expect(bookAccessService.assertUserCanAccessBooks).toHaveBeenCalledWith([1], mockUser);
       expect(recipientService.getOwnedByIds).toHaveBeenCalledWith([10], mockUser);
+    });
+
+    it('should resolve query selections and queue every matching book', async () => {
+      const dto: SendBookDto = { query: { libraryId: 5, q: 'dune' }, recipientIds: [10], providerId: 300 };
+      (bookService.resolveSelectionToIds as vi.Mock).mockResolvedValue([1, 2, 2]);
+
+      const result = await orchestrator.send(dto, mockUser);
+
+      expect(result.queued).toBe(2);
+      expect(bookService.resolveSelectionToIds).toHaveBeenCalledWith(dto, mockUser);
+      expect(bookAccessService.assertUserCanAccessBooks).toHaveBeenCalledWith([1, 2], mockUser);
+      expect(sendLogService.create).toHaveBeenCalledTimes(2);
+      expect(sendLogService.create).toHaveBeenNthCalledWith(1, expect.objectContaining({ bookId: 1 }));
+      expect(sendLogService.create).toHaveBeenNthCalledWith(2, expect.objectContaining({ bookId: 2 }));
     });
 
     it('should expand groups and queue emails', async () => {
@@ -256,6 +280,20 @@ describe('EmailSendOrchestrator', () => {
       (transportService.buildTransporter as vi.Mock).mockReturnValue(mockTransporter);
     });
 
+    it('uses the streamed file path for the attachment filename when relPath is stale', async () => {
+      const task = { recipientEmail: 'test@test.com' } as any;
+      const file = { absolutePath: '/library/Author/new.epub', relPath: 'Author/old.epub', format: 'EPUB' } as any;
+
+      await (orchestrator as any).dispatchSend(400, {}, task, file, 'Subject', 'Body', 0);
+
+      expect(fs.createReadStream).toHaveBeenCalledWith('/library/Author/new.epub');
+      expect(mockTransporter.sendMail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          attachments: [{ filename: 'new.epub', content: expect.any(Readable) }],
+        }),
+      );
+    });
+
     it('should send email and mark log as sent', async () => {
       const task = { recipientEmail: 'test@test.com' } as any;
       const file = { absolutePath: '/test.mobi', relPath: 'test.mobi' } as any;
@@ -275,7 +313,7 @@ describe('EmailSendOrchestrator', () => {
     it('should retry on failure', async () => {
       vi.useFakeTimers();
       vi.spyOn(global, 'setTimeout');
-      mockTransporter.sendMail.mockRejectedValueOnce(new Error('SMTP Error'));
+      mockTransporter.sendMail.mockRejectedValueOnce(Object.assign(new Error('SMTP Error'), { command: 'MAIL FROM' }));
       (sendLogService.markFailed as vi.Mock).mockResolvedValue({ isFinal: false });
 
       const task = { recipientEmail: 'test@test.com' } as any;
@@ -339,7 +377,7 @@ describe('EmailSendOrchestrator', () => {
     it('should not retry if isFinal is true', async () => {
       vi.useFakeTimers();
       vi.spyOn(global, 'setTimeout');
-      mockTransporter.sendMail.mockRejectedValueOnce(new Error('SMTP Error'));
+      mockTransporter.sendMail.mockRejectedValueOnce(Object.assign(new Error('SMTP Error'), { command: 'MAIL FROM' }));
       (sendLogService.markFailed as vi.Mock).mockResolvedValue({ isFinal: true });
 
       const task = { recipientEmail: 'test@test.com' } as any;
@@ -354,20 +392,20 @@ describe('EmailSendOrchestrator', () => {
   });
 
   describe('buildAttachmentFilename', () => {
-    it('should build filename from relPath and format', () => {
-      const file = { relPath: 'Library/Author/Book.epub', format: 'EPUB' } as any;
+    it('should build filename from absolutePath instead of stale relPath', () => {
+      const file = { absolutePath: '/library/Author/New Name.epub', relPath: 'Library/Author/Old Name.epub', format: 'EPUB' } as any;
       const filename = (orchestrator as any).buildAttachmentFilename(file);
-      expect(filename).toBe('Book.epub');
+      expect(filename).toBe('New Name.epub');
     });
 
     it('should use "book" if relPath is missing', () => {
-      const file = { relPath: null, format: 'PDF' } as any;
+      const file = { absolutePath: '/library/book.pdf', relPath: null, format: 'PDF' } as any;
       const filename = (orchestrator as any).buildAttachmentFilename(file);
       expect(filename).toBe('book.pdf');
     });
 
     it('should handle missing format', () => {
-      const file = { relPath: 'some/book', format: null } as any;
+      const file = { absolutePath: '/library/some/book', relPath: 'some/old-book', format: null } as any;
       const filename = (orchestrator as any).buildAttachmentFilename(file);
       expect(filename).toBe('book');
     });

@@ -1,11 +1,12 @@
 import { randomUUID } from 'crypto';
-import { mkdir, readFile, stat, writeFile } from 'fs/promises';
+import { mkdir, readFile, stat, utimes, writeFile } from 'fs/promises';
 import { dirname, join, relative } from 'path';
 
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { Permission } from '@bookorbit/types';
 import { ConfigService } from '@nestjs/config';
 
+import { normalizeMetadataTextKey } from '../src/common/utils/metadata-text-normalize.utils';
 import { createCoverToken } from '../src/modules/opds/opds-auth.guard';
 import * as schema from '../src/db/schema';
 import { createEpubFixture, createFb2Fixture, writeFixtureFile } from './e2e/opds/opds-fixture-builder';
@@ -445,6 +446,21 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       expect(searchResponse.body).toContain('/api/v1/opds/catalog?q={searchTerms}');
     });
 
+    // Clients that skip OpenSearch discovery need the templated link inline, on every
+    // feed they can land on, or they show no search affordance at all (issue #860).
+    it('advertises the inline templated search link on every navigable feed', async () => {
+      const paths = ['/api/v1/opds', '/api/v1/opds/libraries', '/api/v1/opds/collections', '/api/v1/opds/smart-scopes'];
+      const acquisitionPaths = ['/api/v1/opds/authors', '/api/v1/opds/series', '/api/v1/opds/catalog', '/api/v1/opds/recent'];
+
+      for (const path of [...paths, ...acquisitionPaths]) {
+        const response = await opdsGet(path, ownerCredentials);
+        expect(response.statusCode).toBe(200);
+        expect(response.body).toContain(
+          '<link rel="search" href="/api/v1/opds/catalog?q={searchTerms}" type="application/atom+xml" title="Search"/>',
+        );
+      }
+    });
+
     it('scopes libraries, collections, smartScopes, authors, and series to the authenticated parent user', async () => {
       const librariesResponse = await opdsGet('/api/v1/opds/libraries', ownerCredentials);
       expect(librariesResponse.statusCode).toBe(200);
@@ -470,6 +486,122 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       expect(seriesResponse.statusCode).toBe(200);
       expect(seriesResponse.body).toContain(visibleSeriesName);
       expect(seriesResponse.body).not.toContain(hiddenSeriesName);
+    });
+
+    it('exposes public collections across OPDS and KOReader with viewer-scoped counts and access', async () => {
+      const reader = await createUserAndLogin(ctx, { permissions: [Permission.OpdsAccess, Permission.KoreaderSync] });
+      const noLibraryReader = await createUserAndLogin(ctx, { permissions: [Permission.OpdsAccess] });
+      const readerOpds = await createOpdsUserCredential(ctx, { userId: reader.userId });
+      const noLibraryOpds = await createOpdsUserCredential(ctx, { userId: noLibraryReader.userId });
+      const credentials = { username: readerOpds.row.username, password: readerOpds.password };
+      const koreaderHeaders = { 'x-auth-user': reader.username, 'x-auth-key': reader.password };
+      await grantLibraryAccess(ctx, reader.userId, visibleLibrary.libraryId);
+      const credentialResponse = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/koreader/credentials',
+        headers: authHeader(reader.accessToken),
+        payload: { username: reader.username, password: reader.password },
+      });
+      expect([200, 201]).toContain(credentialResponse.statusCode);
+
+      const [excludedTag] = await ctx.db
+        .insert(schema.tags)
+        .values({ name: `opds-excluded-${randomUUID()}` })
+        .returning();
+      await ctx.db.insert(schema.bookTags).values({ bookId: visibleBookBeta.bookId, tagId: excludedTag.id });
+      await ctx.db.insert(schema.userContentFilterTags).values({ userId: reader.userId, tagId: excludedTag.id, filterType: 'exclude' });
+      const unavailableBooks = await ctx.db
+        .insert(schema.books)
+        .values(
+          (['missing', 'processing'] as const).map((status) => ({
+            libraryId: visibleLibrary.libraryId,
+            libraryFolderId: visibleLibrary.libraryFolderId,
+            folderPath: join(visibleLibrary.folderPath, `unavailable-${status}-${randomUUID()}`),
+            status,
+          })),
+        )
+        .returning({ id: schema.books.id });
+      const [publicCollection, ownCollection, emptyCollection] = await ctx.db
+        .insert(schema.collections)
+        .values([
+          { userId: intruder.userId, name: `public-collection-${randomUUID()}`, isPublic: true },
+          { userId: reader.userId, name: `private-own-${randomUUID()}` },
+          { userId: intruder.userId, name: `public-empty-${randomUUID()}`, isPublic: true },
+        ])
+        .returning();
+      await ctx.db.insert(schema.collectionBooks).values(
+        [visibleBookAlpha.bookId, visibleBookBeta.bookId, hiddenBook.bookId, ...unavailableBooks.map((book) => book.id)].map((bookId) => ({
+          collectionId: publicCollection.id,
+          bookId,
+        })),
+      );
+
+      const koreaderGet = (url: string) => ctx.app.inject({ method: 'GET', url, headers: koreaderHeaders });
+      try {
+        const web = await ctx.app.inject({ method: 'GET', url: '/api/v1/collections', headers: authHeader(reader.accessToken) });
+        expect(web.statusCode).toBe(200);
+        expect(web.json()).toEqual(expect.arrayContaining([expect.objectContaining({ id: publicCollection.id })]));
+
+        const navigation = await opdsGet('/api/v1/opds/collections', credentials);
+        expect(navigation.statusCode).toBe(200);
+        expect(navigation.body).toContain(`collectionId=${publicCollection.id}`);
+        expect(navigation.body).toContain('<content type="text">1 books</content>');
+        expect(navigation.body).not.toContain(`collectionId=${foreignCollectionId}`);
+
+        const section = await koreaderGet('/api/v1/koreader/plugin/catalog/sections/collections');
+        expect(section.statusCode).toBe(200);
+        expect(section.json().items).toEqual([
+          expect.objectContaining({ id: String(ownCollection.id), count: 0 }),
+          expect.objectContaining({ id: String(publicCollection.id), count: 1 }),
+          expect.objectContaining({ id: String(emptyCollection.id), count: 0 }),
+        ]);
+        const dashboard = await koreaderGet('/api/v1/koreader/plugin/catalog/dashboard');
+        expect(dashboard.statusCode).toBe(200);
+        expect(dashboard.json().browseCounts.collections).toBe(3);
+
+        const catalog = await opdsGet(`/api/v1/opds/catalog?collectionId=${publicCollection.id}`, credentials);
+        expect(catalog.statusCode).toBe(200);
+        expect(catalog.body).toContain('<opensearch:totalResults>1</opensearch:totalResults>');
+        expect(catalog.body).toContain('Visible Alpha');
+        expect(catalog.body).not.toContain('Visible Beta');
+        expect(catalog.body).not.toContain('Hidden Gamma');
+        for (const route of ['books', 'manifest']) {
+          const response = await koreaderGet(`/api/v1/koreader/plugin/catalog/${route}?collectionId=${publicCollection.id}`);
+          expect(response.statusCode).toBe(200);
+          expect(response.json().items.map((book: { id: number }) => book.id)).toEqual([visibleBookAlpha.bookId]);
+        }
+        const privateCatalog = await koreaderGet(`/api/v1/koreader/plugin/catalog/books?collectionId=${foreignCollectionId}`);
+        expect(privateCatalog.statusCode).toBe(403);
+
+        const emptyNavigation = await opdsGet('/api/v1/opds/collections', {
+          username: noLibraryOpds.row.username,
+          password: noLibraryOpds.password,
+        });
+        expect(emptyNavigation.statusCode).toBe(200);
+        expect(emptyNavigation.body).toContain(`collectionId=${publicCollection.id}`);
+        expect(emptyNavigation.body).toContain('<content type="text">0 books</content>');
+        expect(emptyNavigation.body).not.toMatch(/<content type="text">[1-9]\d* books<\/content>/);
+
+        await ctx.db.update(schema.collections).set({ isPublic: false }).where(eq(schema.collections.id, publicCollection.id));
+        const revokedNavigation = await opdsGet('/api/v1/opds/collections', credentials);
+        expect(revokedNavigation.body).not.toContain(`collectionId=${publicCollection.id}`);
+        const revokedCatalog = await opdsGet(`/api/v1/opds/catalog?collectionId=${publicCollection.id}`, credentials);
+        expect(revokedCatalog.statusCode).toBe(403);
+        const revokedManifest = await koreaderGet(`/api/v1/koreader/plugin/catalog/manifest?collectionId=${publicCollection.id}`);
+        expect(revokedManifest.statusCode).toBe(403);
+        const revokedDashboard = await koreaderGet('/api/v1/koreader/plugin/catalog/dashboard');
+        expect(revokedDashboard.json().browseCounts.collections).toBe(2);
+      } finally {
+        await ctx.db.delete(schema.collections).where(inArray(schema.collections.id, [publicCollection.id, ownCollection.id, emptyCollection.id]));
+        await ctx.db.delete(schema.books).where(
+          inArray(
+            schema.books.id,
+            unavailableBooks.map((book) => book.id),
+          ),
+        );
+        await ctx.db.delete(schema.tags).where(eq(schema.tags.id, excludedTag.id));
+        await ctx.db.delete(schema.users).where(inArray(schema.users.id, [reader.userId, noLibraryReader.userId]));
+      }
     });
 
     it('enforces catalog pagination, filters, and strict query validation', async () => {
@@ -602,6 +734,60 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       expectError(forbiddenBookDownloadResponse, 403, 'No access to this book');
     });
 
+    it('recovers a stale OPDS file after a timestamp-only change without a manual scan', async () => {
+      const file = visibleBookBeta;
+      const unsigned = `/api/v1/opds/${file.bookId}/download?fileId=${file.bookFileId}`;
+      const catalogLink = async () => {
+        const feed = await opdsGet('/api/v1/opds/catalog', ownerCredentials);
+        const href = feed.body.match(new RegExp(`href="([^"]*/${file.bookId}/download[^"]*selection=[^"]+)"`))?.[1];
+        expect(href).toBeDefined();
+        return href!.replaceAll('&amp;', '&');
+      };
+      const oldLink = await catalogLink();
+      const original = await opdsGet(oldLink, ownerCredentials);
+      expect(original.statusCode).toBe(200);
+      const info = await stat(file.absolutePath);
+      await utimes(file.absolutePath, info.atime, new Date());
+
+      const conflict = await opdsGet(unsigned, ownerCredentials);
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json()).toMatchObject({ errorCode: 'DELIVERY_SOURCE_CHANGED' });
+      await expect.poll(catalogLink, { timeout: 25_000, interval: 500 }).not.toBe(oldLink);
+      expect((await opdsGet(unsigned, ownerCredentials)).statusCode).toBe(200);
+
+      const freshLink = await catalogLink();
+      expect(freshLink).not.toBe(oldLink);
+      const recovered = await opdsGet(freshLink, ownerCredentials);
+      expect(recovered.statusCode).toBe(200);
+      expect(recovered.rawPayload).toEqual(original.rawPayload);
+      const expired = await opdsGet(oldLink, ownerCredentials);
+      expect(expired.statusCode).toBe(409);
+      expect(expired.json()).toMatchObject({ errorCode: 'DELIVERY_SELECTION_EXPIRED' });
+    });
+
+    it('recovers an externally rewritten secondary format and retains its sibling editions', async () => {
+      const fileId = visibleAlphaAlternativeFileIds.fb2;
+      const url = `/api/v1/opds/${visibleBookAlpha.bookId}/download?fileId=${fileId}`;
+      const path = join(visibleLibrary.folderPath, 'visible-alpha.fb2');
+      const replacement = (await readFile(path, 'utf8')).replace('fixture content', 'updated contents');
+      await writeFile(path, replacement);
+      const past = new Date(Date.now() - 120_000);
+      await utimes(path, past, past);
+      const conflict = await opdsGet(url, ownerCredentials);
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json()).toMatchObject({ errorCode: 'DELIVERY_SOURCE_CHANGED' });
+
+      await expect.poll(async () => (await opdsGet(url, ownerCredentials)).statusCode, { timeout: 5000 }).toBe(200);
+      expect((await opdsGet(url, ownerCredentials)).body).toBe(replacement);
+      const files = await ctx.db
+        .select({ id: schema.bookFiles.id })
+        .from(schema.bookFiles)
+        .where(eq(schema.bookFiles.bookId, visibleBookAlpha.bookId));
+      expect(files.map((file) => file.id)).toEqual(
+        expect.arrayContaining([visibleBookAlpha.bookFileId, ...Object.values(visibleAlphaAlternativeFileIds)]),
+      );
+    });
+
     it('exposes every content file for multi-format books', async () => {
       const catalogResponse = await opdsGet('/api/v1/opds/catalog?page=1&size=10', ownerCredentials);
 
@@ -627,7 +813,9 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       );
       expect(mobiDownloadResponse.statusCode).toBe(200);
       expect(mobiDownloadResponse.headers['content-type']).toContain('application/x-mobipocket-ebook');
-      expect(mobiDownloadResponse.headers['content-disposition']).toMatch(/\.mobi"$/);
+      expect(mobiDownloadResponse.headers['content-disposition']).toBe(
+        'attachment; filename="visible-alpha.mobi"; filename*=UTF-8\'\'visible-alpha.mobi',
+      );
     });
 
     it('exposes and downloads raw FB2 acquisition files', async () => {
@@ -645,7 +833,7 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       expect(downloadResponse.statusCode).toBe(200);
       expect(downloadResponse.headers['content-type']).toContain('application/x-fictionbook+xml');
       expect(downloadResponse.headers['content-disposition']).toContain('attachment;');
-      expect(downloadResponse.headers['content-disposition']).toMatch(/\.fb2"$/);
+      expect(downloadResponse.headers['content-disposition']).toBe('attachment; filename="visible-raw.fb2"; filename*=UTF-8\'\'visible-raw.fb2');
       expect(downloadResponse.body).toBe(rawFb2FixtureContent);
     });
   });
@@ -667,7 +855,7 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
         relPath: relative(library.folderPath, absolutePath),
         ino: fileStat.ino,
         sizeBytes: fileStat.size,
-        mtime: fileStat.mtime,
+        mtime: new Date(Math.floor(fileStat.mtimeMs)),
         format,
         role: 'content',
         sortOrder,
@@ -679,13 +867,34 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
   }
 
   async function seedBookMetadata(bookId: number, title: string, seriesName: string, seriesIndex: number, isbn13?: string): Promise<void> {
-    const values = { bookId, title, seriesName, seriesIndex, ...(isbn13 !== undefined ? { isbn13 } : {}) };
-    const set = { title, seriesName, seriesIndex, ...(isbn13 !== undefined ? { isbn13 } : {}) };
+    const normalizedName = normalizeMetadataTextKey(seriesName);
+    if (!normalizedName) throw new Error(`Series normalization failed for ${seriesName}`);
+
+    const [series] = await ctx.db
+      .insert(schema.bookSeries)
+      .values({ name: seriesName, normalizedName })
+      .onConflictDoUpdate({
+        target: [schema.bookSeries.normalizedName, schema.bookSeries.kind],
+        set: { name: seriesName, updatedAt: new Date() },
+      })
+      .returning({ id: schema.bookSeries.id });
+    if (!series) throw new Error(`Series upsert failed for ${seriesName}`);
+
+    const values = { bookId, title, seriesId: series.id, seriesName, seriesIndex, ...(isbn13 !== undefined ? { isbn13 } : {}) };
+    const set = { title, seriesId: series.id, seriesName, seriesIndex, ...(isbn13 !== undefined ? { isbn13 } : {}) };
 
     await ctx.db.insert(schema.bookMetadata).values(values).onConflictDoUpdate({
       target: schema.bookMetadata.bookId,
       set,
     });
+
+    await ctx.db
+      .insert(schema.bookSeriesMemberships)
+      .values({ bookId, seriesId: series.id, seriesIndex, displayOrder: 0 })
+      .onConflictDoUpdate({
+        target: [schema.bookSeriesMemberships.bookId, schema.bookSeriesMemberships.seriesId],
+        set: { seriesIndex, displayOrder: 0, updatedAt: new Date() },
+      });
   }
 
   async function linkBookAuthor(bookId: number, authorName: string): Promise<void> {

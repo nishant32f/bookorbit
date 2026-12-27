@@ -7,6 +7,7 @@ describe('resolveCollapsePreference', () => {
     expect(resolveCollapsePreference(undefined, {})).toBe(false);
     expect(resolveCollapsePreference(undefined, { libraryId: 1 })).toBe(false);
     expect(resolveCollapsePreference(undefined, { collectionId: 5 })).toBe(false);
+    expect(resolveCollapsePreference(undefined, { smartScopeId: 8 })).toBe(false);
   });
 
   it('returns global value when no context is provided', () => {
@@ -37,6 +38,12 @@ describe('resolveCollapsePreference', () => {
     expect(resolveCollapsePreference(prefs, { collectionId: 7 })).toBe(true);
   });
 
+  it('returns smart scope override when present', () => {
+    const prefs: SeriesCollapsePreferences = { global: false, libraries: {}, collections: {}, smartScopes: { '8': true } };
+    expect(resolveCollapsePreference(prefs, { smartScopeId: 8 })).toBe(true);
+    expect(resolveCollapsePreference(prefs, { smartScopeId: 9 })).toBe(false);
+  });
+
   it('prefers collection override over library override', () => {
     const prefs: SeriesCollapsePreferences = {
       global: false,
@@ -58,5 +65,36 @@ describe('resolveCollapsePreference', () => {
   it('resolves with string keys matching numeric IDs', () => {
     const prefs: SeriesCollapsePreferences = { global: false, libraries: { '42': true }, collections: {} };
     expect(resolveCollapsePreference(prefs, { libraryId: 42 })).toBe(true);
+  });
+
+  describe('author pages', () => {
+    it('returns the author pages flag when it is set', () => {
+      const prefs: SeriesCollapsePreferences = { global: false, libraries: {}, collections: {}, authorPages: true };
+      expect(resolveCollapsePreference(prefs, { authorPages: true })).toBe(true);
+    });
+
+    it('stays off for prefs saved before the flag existed, whatever global says', () => {
+      const prefs: SeriesCollapsePreferences = { global: true, libraries: {}, collections: {} };
+      expect(resolveCollapsePreference(prefs, { authorPages: true })).toBe(false);
+    });
+
+    it('does not inherit global, in either direction', () => {
+      const globalOn: SeriesCollapsePreferences = { global: true, libraries: {}, collections: {}, authorPages: false };
+      expect(resolveCollapsePreference(globalOn, { authorPages: true })).toBe(false);
+
+      const globalOff: SeriesCollapsePreferences = { global: false, libraries: {}, collections: {}, authorPages: true };
+      expect(resolveCollapsePreference(globalOff, { authorPages: true })).toBe(true);
+    });
+
+    it('ignores library overrides, since the author page filter is not a scope', () => {
+      const prefs: SeriesCollapsePreferences = { global: false, libraries: { '3': true }, collections: {}, authorPages: false };
+      expect(resolveCollapsePreference(prefs, { authorPages: true, libraryId: 3 })).toBe(false);
+    });
+
+    it('leaves the other scopes untouched when the flag is on', () => {
+      const prefs: SeriesCollapsePreferences = { global: false, libraries: { '3': true }, collections: {}, authorPages: true };
+      expect(resolveCollapsePreference(prefs, { libraryId: 3 })).toBe(true);
+      expect(resolveCollapsePreference(prefs, {})).toBe(false);
+    });
   });
 });

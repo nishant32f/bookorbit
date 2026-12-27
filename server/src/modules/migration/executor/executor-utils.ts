@@ -1,4 +1,8 @@
 import * as schema from '../../../db/schema';
+import { isAudioFormat, isComicFormat } from '@bookorbit/types';
+import { chapterProvenance, normalizeAudiobookChapters } from '../../../common/utils/audiobook-chapters.utils';
+import { normalizeMetadataText, normalizeMetadataTextKey } from '../../../common/utils/metadata-text-normalize.utils';
+import type { SourceBookFile } from '../adapters/source-adapter.types';
 import { applyPathMappings } from '../planner/matching.service';
 import type { PlannerResult } from '../planner/planner.types';
 
@@ -29,10 +33,50 @@ export function uniqueNumbers(values: number[]): number[] {
   return [...new Set(values.filter((value) => Number.isFinite(value)))];
 }
 
-export function buildSourceFileTargetMap(
-  planned: PlannerResult,
-  targetFilesByBookId: Map<number, Array<{ id: number; hash: string | null; absolutePath: string }>>,
-): Map<string, number> {
+export type ProgressMediaKind = 'audio' | 'comic' | 'epub' | 'pdf' | 'ebook';
+
+export interface TargetBookFile {
+  id: number;
+  hash: string | null;
+  absolutePath: string;
+  format: string | null;
+  sortOrder: number | null;
+  durationSeconds: number | null;
+}
+
+export function normalizeFileFormat(format: string | null | undefined): string | null {
+  const normalized = format?.trim().toLowerCase().replace(/^\./, '');
+  return normalized || null;
+}
+
+export function progressMediaKind(format: string | null | undefined): ProgressMediaKind | null {
+  const normalized = normalizeFileFormat(format);
+  if (!normalized) return null;
+  if (isAudioFormat(normalized)) return 'audio';
+  if (isComicFormat(normalized)) return 'comic';
+  if (normalized === 'epub' || normalized === 'kepub') return 'epub';
+  if (normalized === 'pdf') return 'pdf';
+  return 'ebook';
+}
+
+export function sourceFileFormat(sourceFile: SourceBookFile): string | null {
+  const declared = normalizeFileFormat(sourceFile.format);
+  if (declared) return declared;
+
+  for (const candidate of [sourceFile.fileName, sourceFile.filePath, sourceFile.fileSubPath]) {
+    const match = candidate?.match(/\.([A-Za-z0-9]+)$/);
+    if (match) return normalizeFileFormat(match[1]);
+  }
+  return null;
+}
+
+export function areProgressFormatsCompatible(sourceFormat: string | null | undefined, targetFormat: string | null | undefined): boolean {
+  const sourceKind = progressMediaKind(sourceFormat);
+  const targetKind = progressMediaKind(targetFormat);
+  return sourceKind != null && sourceKind === targetKind;
+}
+
+export function buildSourceFileTargetMap(planned: PlannerResult, targetFilesByBookId: Map<number, TargetBookFile[]>): Map<string, number> {
   const sourceBooksById = new Map(planned.execution.sourceData.books.map((book) => [book.sourceBookId, book]));
   const out = new Map<string, number>();
 
@@ -42,28 +86,100 @@ export function buildSourceFileTargetMap(
     const targetFiles = targetFilesByBookId.get(match.targetBookId) ?? [];
     if (sourceFiles.length === 0 || targetFiles.length === 0) continue;
 
+    const orderedTargetFiles = [...targetFiles].sort(compareTargetFileOrder);
+    const usedTargetFileIds = new Set<number>();
+
     for (const sourceFile of sourceFiles) {
       if (out.has(sourceFile.sourceFileId)) continue;
 
+      const sourceFormat = sourceFileFormat(sourceFile);
+      // Hash and absolute-path equality identify the same file outright, so a target row with
+      // no recorded format must not be excluded from those two strategies. The weaker
+      // kind-based fallbacks below still require a known format on both sides.
+      const compatibleTargets = sourceFormat
+        ? orderedTargetFiles.filter(
+            (targetFile) => progressMediaKind(targetFile.format) === null || areProgressFormatsCompatible(sourceFormat, targetFile.format),
+          )
+        : orderedTargetFiles;
+
       if (sourceFile.fileHash) {
-        const byHash = targetFiles.filter((tf) => tf.hash === sourceFile.fileHash);
-        if (byHash.length === 1) {
+        const byHash = compatibleTargets.filter((tf) => tf.hash === sourceFile.fileHash);
+        if (byHash.length === 1 && !usedTargetFileIds.has(byHash[0].id)) {
           out.set(sourceFile.sourceFileId, byHash[0].id);
+          usedTargetFileIds.add(byHash[0].id);
           continue;
         }
       }
 
       const mappedPath = applyPathMappings(sourceFile.filePath, planned.plan.pathMappings);
       if (mappedPath) {
-        const byPath = targetFiles.filter((tf) => tf.absolutePath === mappedPath);
-        if (byPath.length === 1) {
+        const byPath = compatibleTargets.filter((tf) => tf.absolutePath === mappedPath);
+        if (byPath.length === 1 && !usedTargetFileIds.has(byPath[0].id)) {
           out.set(sourceFile.sourceFileId, byPath[0].id);
+          usedTargetFileIds.add(byPath[0].id);
+        }
+      }
+    }
+
+    const sourceFilesByKind = groupSourceFilesByProgressKind(sourceFiles);
+    for (const [kind, compatibleSourceFiles] of sourceFilesByKind) {
+      const compatibleTargetFiles = orderedTargetFiles.filter((targetFile) => progressMediaKind(targetFile.format) === kind);
+      if (compatibleSourceFiles.length === 1 && compatibleTargetFiles.length === 1) {
+        if (!out.has(compatibleSourceFiles[0].sourceFileId) && !usedTargetFileIds.has(compatibleTargetFiles[0].id)) {
+          out.set(compatibleSourceFiles[0].sourceFileId, compatibleTargetFiles[0].id);
+          usedTargetFileIds.add(compatibleTargetFiles[0].id);
+        }
+        continue;
+      }
+
+      if (
+        compatibleSourceFiles.length !== compatibleTargetFiles.length ||
+        !hasDeterministicSourceOrder(compatibleSourceFiles) ||
+        !hasDeterministicTargetOrder(compatibleTargetFiles)
+      ) {
+        continue;
+      }
+
+      const orderedSourceFiles = [...compatibleSourceFiles].sort(compareSourceFileOrder);
+      for (let index = 0; index < orderedSourceFiles.length; index += 1) {
+        const sourceFile = orderedSourceFiles[index];
+        if (!out.has(sourceFile.sourceFileId) && !usedTargetFileIds.has(compatibleTargetFiles[index].id)) {
+          out.set(sourceFile.sourceFileId, compatibleTargetFiles[index].id);
+          usedTargetFileIds.add(compatibleTargetFiles[index].id);
         }
       }
     }
   }
 
   return out;
+}
+
+function groupSourceFilesByProgressKind(sourceFiles: SourceBookFile[]): Map<ProgressMediaKind, SourceBookFile[]> {
+  const result = new Map<ProgressMediaKind, SourceBookFile[]>();
+  for (const sourceFile of sourceFiles) {
+    const kind = progressMediaKind(sourceFileFormat(sourceFile));
+    if (!kind) continue;
+    const files = result.get(kind) ?? [];
+    files.push(sourceFile);
+    result.set(kind, files);
+  }
+  return result;
+}
+
+function hasDeterministicSourceOrder(files: SourceBookFile[]): boolean {
+  return files.every((file) => Number.isFinite(file.sortOrder)) && new Set(files.map((file) => file.sortOrder)).size === files.length;
+}
+
+function hasDeterministicTargetOrder(files: TargetBookFile[]): boolean {
+  return files.every((file) => Number.isFinite(file.sortOrder)) && new Set(files.map((file) => file.sortOrder)).size === files.length;
+}
+
+function compareSourceFileOrder(a: SourceBookFile, b: SourceBookFile): number {
+  return (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER) || a.sourceFileId.localeCompare(b.sourceFileId);
+}
+
+function compareTargetFileOrder(a: TargetBookFile, b: TargetBookFile): number {
+  return (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER) || a.id - b.id;
 }
 
 export function buildMetadataPatch(sourceBook: {
@@ -77,16 +193,18 @@ export function buildMetadataPatch(sourceBook: {
   language: string | null;
   pageCount?: number | null;
   seriesName?: string | null;
-  seriesIndex?: number | null;
+  seriesIndex?: string | null;
   rating?: number | null;
   googleBooksId?: string | null;
   goodreadsId?: string | null;
   amazonId?: string | null;
   hardcoverId?: string | null;
+  koboId?: string | null;
   audibleId?: string | null;
   comicvineId?: string | null;
   durationSeconds?: number | null;
   abridged?: boolean | null;
+  chapters?: readonly unknown[] | null;
   presentFields?: string[];
 }): Partial<typeof schema.bookMetadata.$inferInsert> {
   const field = <T>(name: string, value: T | undefined): T | undefined =>
@@ -98,22 +216,32 @@ export function buildMetadataPatch(sourceBook: {
     isbn10: field('isbn10', truncateNullableText(sourceBook.isbn10, 10)),
     isbn13: field('isbn13', truncateNullableText(sourceBook.isbn13, 13)),
     description: field('description', sourceBook.description),
-    publisher: field('publisher', truncateNullableText(sourceBook.publisher, 500)),
+    publisher: field('publisher', truncateNullableMetadataText(sourceBook.publisher, 500)),
     publishedYear: field('publishedYear', sanitizeBoundedInteger(sourceBook.publishedYear, 1000, 2200)),
     language: field('language', truncateNullableText(sourceBook.language, 100)),
     pageCount: field('pageCount', sanitizeNonNegativeInteger(sourceBook.pageCount)),
-    seriesName: field('seriesName', truncateNullableText(sourceBook.seriesName, 500)),
+    seriesName: field('seriesName', truncateNullableMetadataText(sourceBook.seriesName, 500)),
     seriesIndex: field('seriesIndex', sourceBook.seriesIndex),
     rating: field('rating', sanitizeBoundedInteger(sourceBook.rating, 1, 10)),
     googleBooksId: field('googleBooksId', truncateNullableText(sourceBook.googleBooksId, 50)),
     goodreadsId: field('goodreadsId', truncateNullableText(sourceBook.goodreadsId, 50)),
     amazonId: field('amazonId', truncateNullableText(sourceBook.amazonId, 20)),
     hardcoverId: field('hardcoverId', truncateNullableText(sourceBook.hardcoverId, 255)),
+    koboId: field('koboId', truncateNullableText(sourceBook.koboId, 255)),
     audibleId: field('audibleId', truncateNullableText(sourceBook.audibleId, 20)),
     comicvineId: field('comicvineId', truncateNullableText(sourceBook.comicvineId, 50)),
     durationSeconds: field('durationSeconds', sanitizeNonNegativeInteger(sourceBook.durationSeconds)),
     abridged: field('abridged', sourceBook.abridged === undefined ? undefined : (sourceBook.abridged ?? false)),
+    ...migratedChapters(field('chapters', sourceBook.chapters)),
   });
+}
+
+// Only a non-empty list is carried over: a source with no chapters must not erase the ones
+// BookOrbit read from the files.
+function migratedChapters(chapters: readonly unknown[] | null | undefined): Partial<typeof schema.bookMetadata.$inferInsert> {
+  const normalized = chapters?.length ? normalizeAudiobookChapters(chapters) : [];
+  if (normalized.length === 0) return {};
+  return { chapters: normalized, ...chapterProvenance(normalized, 'migration') };
 }
 
 function sanitizeBoundedInteger(value: number | null | undefined, min: number, max: number): number | null | undefined {
@@ -135,9 +263,11 @@ export function buildContributorValues(contributor: {
   sortName?: string | null;
   description?: string | null;
 }): typeof schema.authors.$inferInsert {
+  const name = normalizeEntityName(contributor.name, 500) ?? '';
+  const sortName = normalizeEntityName(contributor.sortName ?? contributor.name, 500) ?? name;
   return pruneUndefined({
-    name: truncateText(contributor.name, 500),
-    sortName: truncateText(contributor.sortName ?? contributor.name, 500),
+    name,
+    sortName,
     description: contributor.description ?? undefined,
   });
 }
@@ -148,9 +278,13 @@ export function getSourceContributors(
 ): Array<{ name: string; sortName: string | null; description: string | null }> {
   const structured =
     contributors
-      ?.filter((c) => c.name.trim().length > 0)
+      ?.filter((c) => normalizeMetadataText(c.name) !== null)
       .sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0))
-      .map((c) => ({ name: c.name.trim(), sortName: c.sortName ?? null, description: c.description ?? null })) ?? [];
+      .map((c) => ({
+        name: normalizeMetadataText(c.name)!,
+        sortName: normalizeMetadataText(c.sortName),
+        description: c.description ?? null,
+      })) ?? [];
   if (structured.length > 0) return dedupeContributors(structured);
   return parseAuthorNames(legacyValue).map((name) => ({ name, sortName: name, description: null }));
 }
@@ -178,9 +312,9 @@ function parseAuthorNames(value: string | null): string[] {
   const seen = new Set<string>();
   const names: string[] = [];
   for (const rawName of rawNames) {
-    const name = rawName.trim();
-    if (!name) continue;
-    const key = name.toLowerCase();
+    const name = normalizeMetadataText(rawName);
+    const key = normalizeMetadataTextKey(name);
+    if (!name || !key) continue;
     if (seen.has(key)) continue;
     seen.add(key);
     names.push(name);
@@ -219,6 +353,16 @@ export function toDate(value: string | null): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+// user_book_status rejects a finish before its start, and sources produce one: Audiobookshelf
+// reports a progress row's creation time as its start while clients set the finish date freely.
+// The finish date is the one readers care about, so it is kept and the start dropped.
+export function toReadingDates(startedAt: string | null, finishedAt: string | null): { startedAt: Date | null; finishedAt: Date | null } {
+  const started = toDate(startedAt);
+  const finished = toDate(finishedAt);
+  if (started && finished && finished.getTime() < started.getTime()) return { startedAt: null, finishedAt: finished };
+  return { startedAt: started, finishedAt: finished };
+}
+
 export function clampPercent(value: number | null): number {
   if (value == null || !Number.isFinite(value)) return 0;
   return Math.max(0, Math.min(100, value));
@@ -233,9 +377,21 @@ export function truncateText(value: string, maxLength: number): string {
   return value.length <= maxLength ? value : value.slice(0, maxLength);
 }
 
+// Entity names are matched by exact string in search, so an imported name has to land in the
+// same normalized form the rest of the app writes. Normalized twice because the truncation
+// between the two can strand a trailing space.
+export function normalizeEntityName(value: string | null | undefined, maxLength: number): string | null {
+  return normalizeMetadataText(normalizeMetadataText(value)?.slice(0, maxLength));
+}
+
 export function truncateNullableText(value: string | null | undefined, maxLength: number): string | null | undefined {
   if (value == null) return value;
   return truncateText(value, maxLength);
+}
+
+function truncateNullableMetadataText(value: string | null | undefined, maxLength: number): string | null | undefined {
+  if (value === undefined) return undefined;
+  return normalizeMetadataText(value)?.slice(0, maxLength) ?? null;
 }
 
 export function normalizeReadStatus(

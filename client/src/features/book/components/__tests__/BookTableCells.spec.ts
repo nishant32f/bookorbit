@@ -10,6 +10,7 @@ import BookTableFormatCell from '../table/BookTableFormatCell.vue'
 import BookTableProgressCell from '../table/BookTableProgressCell.vue'
 import BookTableReadButtonCell from '../table/BookTableReadButtonCell.vue'
 import type { BookCard, BookFileRef, UserBookStatus } from '@bookorbit/types'
+import { activateI18nLocale } from '@/i18n'
 
 const routerPush = vi.fn<() => void>()
 
@@ -17,24 +18,6 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({
     push: routerPush,
   }),
-}))
-
-vi.mock('@/features/book/composables/useBookStatus', () => ({
-  STATUS_OPTIONS: [
-    { value: 'unread', label: 'Unread' },
-    { value: 'reading', label: 'Reading' },
-    { value: 'read', label: 'Read' },
-  ],
-  STATUS_ICONS: {
-    unread: { template: '<span />' },
-    reading: { template: '<span />' },
-    read: { template: '<span />' },
-  },
-  STATUS_COLORS: {
-    unread: 'text-muted-foreground',
-    reading: 'text-blue-500',
-    read: 'text-green-500',
-  },
 }))
 
 const tooltipStubs = {
@@ -156,23 +139,31 @@ describe('BookTableFormatCell', () => {
 
   it('shows primary format badge', () => {
     const wrapper = mountFormat([{ id: 1, format: 'epub', role: 'primary', sizeBytes: null }])
-    expect(wrapper.text()).toContain('epub')
+    expect(wrapper.text()).toContain('EPUB')
+  })
+
+  it('marks the EPUB format badge for media-overlay read-along files', () => {
+    const wrapper = mountFormat([{ id: 1, format: 'epub', role: 'primary', sizeBytes: null, mediaOverlay: { available: true, durationSeconds: 42 } }])
+    expect(wrapper.text()).toContain('EPUB')
+    expect(wrapper.text()).not.toContain('NARR')
+    expect(wrapper.text()).toContain('Read-aloud EPUB')
+    expect(wrapper.find('.lucide-headphones').exists()).toBe(true)
   })
 
   it('shows multiple format badges for multiple files', () => {
     const wrapper = mountFormat([
       { id: 1, format: 'epub', role: 'primary', sizeBytes: null },
-      { id: 2, format: 'pdf', role: 'secondary', sizeBytes: null },
+      { id: 2, format: 'pdf', role: 'content', sizeBytes: null },
     ])
-    expect(wrapper.text()).toContain('epub')
-    expect(wrapper.text()).toContain('pdf')
+    expect(wrapper.text()).toContain('EPUB')
+    expect(wrapper.text()).toContain('PDF')
   })
 
   it('shows overflow indicator for more than 2 formats', () => {
     const wrapper = mountFormat([
       { id: 1, format: 'epub', role: 'primary', sizeBytes: null },
-      { id: 2, format: 'pdf', role: 'secondary', sizeBytes: null },
-      { id: 3, format: 'mobi', role: 'secondary', sizeBytes: null },
+      { id: 2, format: 'pdf', role: 'content', sizeBytes: null },
+      { id: 3, format: 'mobi', role: 'content', sizeBytes: null },
     ])
     expect(wrapper.text()).toContain('+1')
   })
@@ -221,11 +212,13 @@ describe('BookTableReadButtonCell', () => {
     return {
       id: 42,
       status,
+      coverAspectRatio: '2/3',
       title: 'Example Book',
       authors: ['Author'],
       seriesName: null,
       seriesIndex: null,
       files,
+      publishedDate: null,
       publishedYear: null,
       language: null,
       genres: [],
@@ -234,6 +227,7 @@ describe('BookTableReadButtonCell', () => {
       readStatus: null,
       addedAt: '2026-01-01T00:00:00.000Z',
       updatedAt: null,
+      coverVersion: 'legacy:2026-01-01T00:00:00.000Z',
       metadataScore: null,
       hasCover: false,
       hasMetadataLocks: false,
@@ -243,6 +237,7 @@ describe('BookTableReadButtonCell', () => {
       pageCount: null,
       isbn13: null,
       narrators: [],
+      customMetadata: [],
       tags: [],
     }
   }
@@ -275,7 +270,7 @@ describe('BookTableReadButtonCell', () => {
   it('opens the primary readable file in peek mode from the peek button', async () => {
     routerPush.mockReset()
     const wrapper = mountReadButton(makeBook([{ id: 1, format: 'epub', role: 'primary', sizeBytes: null }]))
-    const peekButton = wrapper.findAll('button').find((button) => button.attributes('aria-label') === 'Peek EPUB')
+    const peekButton = wrapper.findAll('button').find((button) => button.attributes('aria-label') === 'Peek EPUB e-book')
     expect(peekButton).toBeTruthy()
     await peekButton!.trigger('click')
     expect(routerPush).toHaveBeenCalledWith({
@@ -290,7 +285,7 @@ describe('BookTableReadButtonCell', () => {
     const wrapper = mountReadButton(
       makeBook([
         { id: 10, format: 'm4b', role: 'primary', sizeBytes: null },
-        { id: 11, format: 'epub', role: 'secondary', sizeBytes: null },
+        { id: 11, format: 'epub', role: 'content', sizeBytes: null },
       ]),
     )
 
@@ -483,14 +478,14 @@ describe('BookTableNumberCell', () => {
     expect(wrapper.emitted('save')?.[0]).toEqual([null])
   })
 
-  it('emits save with float when allowDecimal is true', async () => {
+  it('emits the exact series index label when allowDecimal is true', async () => {
     const wrapper = mount(BookTableNumberCell, {
-      props: { value: 1, isActive: true, allowDecimal: true },
+      props: { value: '1', isActive: true, allowDecimal: true },
     })
     const input = wrapper.find('input')
-    await input.setValue('1.5')
+    await input.setValue('5.10')
     await input.trigger('keydown', { key: 'Enter' })
-    expect(wrapper.emitted('save')?.[0]).toEqual([1.5])
+    expect(wrapper.emitted('save')?.[0]).toEqual(['5.10'])
   })
 
   it('emits cancel on Escape', async () => {
@@ -558,14 +553,14 @@ describe('BookTableNumberCell', () => {
     expect(wrapper.find('input').exists()).toBe(true)
   })
 
-  it('emits save with null for non-numeric input', async () => {
+  it('does not save an invalid series index label', async () => {
     const wrapper = mount(BookTableNumberCell, {
-      props: { value: 1, isActive: true, allowDecimal: true },
+      props: { value: '1', isActive: true, allowDecimal: true },
     })
     const input = wrapper.find('input')
     await input.setValue('abc')
     await input.trigger('keydown', { key: 'Enter' })
-    expect(wrapper.emitted('save')?.[0]).toEqual([null])
+    expect(wrapper.emitted('save')).toBeFalsy()
   })
 
   it('clamps saved values to min and max', async () => {
@@ -608,28 +603,26 @@ describe('BookTableNumberCell', () => {
 // ─── BookTableRatingCell ───────────────────────────────────────────────────────
 
 describe('BookTableRatingCell', () => {
-  it('renders 5 star buttons', () => {
+  it('renders a button for every half-star increment', () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: 3 },
     })
-    expect(wrapper.findAll('button')).toHaveLength(5)
+    expect(wrapper.findAll('button')).toHaveLength(10)
   })
 
   it('emits save with clicked star value', async () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: null },
     })
-    const buttons = wrapper.findAll('button')
-    await buttons[2]!.trigger('click')
-    expect(wrapper.emitted('save')?.[0]).toEqual([3])
+    await wrapper.get('[data-rating="2.5"]').trigger('click')
+    expect(wrapper.emitted('save')?.[0]).toEqual([2.5])
   })
 
   it('emits save with null when clicking the active star (toggle off)', async () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: 3 },
     })
-    const buttons = wrapper.findAll('button')
-    await buttons[2]!.trigger('click')
+    await wrapper.get('[data-rating="3"]').trigger('click')
     expect(wrapper.emitted('save')?.[0]).toEqual([null])
   })
 
@@ -637,7 +630,7 @@ describe('BookTableRatingCell', () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: 3, isReadOnly: true },
     })
-    await wrapper.findAll('button')[2]!.trigger('click')
+    expect(wrapper.find('button').exists()).toBe(false)
     expect(wrapper.emitted('save')).toBeFalsy()
   })
 
@@ -646,20 +639,21 @@ describe('BookTableRatingCell', () => {
       props: { value: 3 },
     })
     expect(wrapper.find('[role="group"]').attributes('aria-label')).toBe('Rating')
-    const buttons = wrapper.findAll('button')
-    expect(buttons[2]?.attributes('aria-pressed')).toBe('true')
-    expect(buttons[2]?.attributes('aria-label')).toBe('Remove rating')
-    expect(buttons[3]?.attributes('aria-label')).toBe('Rate 4 out of 5')
+    const selected = wrapper.get('[data-rating="3"]')
+    expect(selected.attributes('aria-pressed')).toBe('true')
+    expect(selected.attributes('aria-label')).toBe('Remove rating')
+    expect(wrapper.get('[data-rating="3.5"]').attributes('aria-label')).toBe('Rate 3.5 out of 5')
   })
 
   it('supports keyboard interaction', async () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: 2 },
     })
-    const buttons = wrapper.findAll('button')
-    await buttons[1]!.trigger('keydown', { key: 'ArrowRight' })
-    await buttons[2]!.trigger('keydown', { key: 'Enter' })
-    expect(wrapper.emitted('save')?.[0]).toEqual([3])
+    await wrapper.get('[data-rating="2"]').trigger('keydown', { key: 'ArrowRight' })
+    const next = wrapper.get('[data-rating="2.5"]')
+    expect(next.attributes('tabindex')).toBe('0')
+    await next.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('save')?.[0]).toEqual([2.5])
   })
 })
 
@@ -833,14 +827,14 @@ describe('BookTableReadStatusCell', () => {
     expect(wrapper.emitted('cancel')).toBeTruthy()
   })
 
-  it('does not emit cancel after a status is selected', async () => {
+  it('saves the Finished status as read without emitting cancel', async () => {
+    activateI18nLocale('en')
     const wrapper = mountStatus({ value: baseStatus, isActive: true })
-    const items = wrapper.findAll('button')
-    const readBtn = items.find((b) => b.text().includes('Read'))
-    await readBtn!.trigger('click')
+    const finished = wrapper.findAll('button').find((button) => button.text() === 'Finished')
+    await finished!.trigger('click')
     await wrapper.findComponent({ name: 'DropdownMenu' }).vm.$emit('update:open', false)
-    const cancelCount = wrapper.emitted('cancel')?.length ?? 0
-    expect(cancelCount).toBe(0)
+    expect(wrapper.emitted('save')).toEqual([['read']])
+    expect(wrapper.emitted('cancel')).toBeUndefined()
   })
 
   it('emits navigate next on Tab in dropdown content', async () => {

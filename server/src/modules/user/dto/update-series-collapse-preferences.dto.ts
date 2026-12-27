@@ -32,4 +32,23 @@ export class UpdateSeriesCollapsePreferencesDto {
   @IsOptional()
   @IsBooleanOrNullRecord()
   collections?: Record<string, boolean | null>;
+
+  @IsOptional()
+  @IsBooleanOrNullRecord()
+  smartScopes?: Record<string, boolean | null>;
+
+  /** One flag for every author page; there is no per-author bucket to override it. */
+  @IsOptional()
+  @IsBoolean()
+  authorPages?: boolean;
+
+  /** One flag for every genre and tag page. */
+  @IsOptional()
+  @IsBoolean()
+  taxonomyPages?: boolean;
+
+  /** One flag for every page of books behind a Library Stats number. */
+  @IsOptional()
+  @IsBoolean()
+  statisticsPages?: boolean;
 }

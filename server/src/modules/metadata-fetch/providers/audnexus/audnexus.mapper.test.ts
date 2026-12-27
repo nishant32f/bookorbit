@@ -64,7 +64,7 @@ describe('mapAudNexusBook — basic fields', () => {
 
   it('strips HTML from summary when description is absent', () => {
     const result = mapAudNexusBook(makeBook({ summary: '<p>A lone <b>astronaut</b>.</p>' }));
-    expect(result.description).toBe('A lone astronaut .');
+    expect(result.description).toBe('A lone astronaut.');
   });
 
   it('maps publisherName', () => {
@@ -141,23 +141,53 @@ describe('mapAudNexusBook — series', () => {
       }),
     );
     expect(result.seriesName).toBe('The Expanse');
-    expect(result.seriesIndex).toBe(3);
+    expect(result.seriesIndex).toBe('3');
+    expect(result.seriesMemberships).toEqual([{ seriesName: 'The Expanse', seriesIndex: '3' }]);
+  });
+
+  it('maps all series memberships from the AudNexus Confessor payload', () => {
+    const result = mapAudNexusBook(
+      makeBook({
+        asin: 'B002V1NSN2',
+        title: 'Confessor',
+        authors: [{ name: 'Terry Goodkind', asin: 'B000APC0XE' }],
+        seriesPrimary: {
+          asin: 'B005NB27MK',
+          name: 'Sword of Truth',
+          position: '11',
+        },
+        seriesSecondary: {
+          asin: 'B014QFZEPK',
+          name: 'Chainfire Trilogy',
+          position: '3',
+        },
+      }),
+    );
+
+    expect(result.seriesName).toBe('Sword of Truth');
+    expect(result.seriesIndex).toBe('11');
+    expect(result.seriesMemberships).toEqual([
+      { seriesName: 'Sword of Truth', seriesIndex: '11' },
+      { seriesName: 'Chainfire Trilogy', seriesIndex: '3' },
+    ]);
   });
 
   it('maps seriesName and numeric seriesPart', () => {
     const result = mapAudNexusBook(makeBook({ seriesName: 'The Expanse', seriesPart: '3' }));
     expect(result.seriesName).toBe('The Expanse');
-    expect(result.seriesIndex).toBe(3);
+    expect(result.seriesIndex).toBe('3');
+    expect(result.seriesMemberships).toEqual([{ seriesName: 'The Expanse', seriesIndex: '3' }]);
   });
 
   it('handles decimal seriesPart', () => {
     const result = mapAudNexusBook(makeBook({ seriesPart: '1.5' }));
-    expect(result.seriesIndex).toBe(1.5);
+    expect(result.seriesIndex).toBe('1.5');
   });
 
   it('leaves seriesIndex undefined when seriesPart is absent', () => {
     const result = mapAudNexusBook(makeBook({ seriesName: 'A Series' }));
     expect(result.seriesIndex).toBeUndefined();
+    expect(result.seriesMemberships).toEqual([{ seriesName: 'A Series' }]);
   });
 });
 

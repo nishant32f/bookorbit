@@ -11,7 +11,8 @@ vi.mock('../../fetch-with-throttle', () => ({
   fetchWithThrottle: vi.fn(),
 }));
 
-vi.mock('../provider-utils', () => ({
+vi.mock('../provider-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../provider-utils')>()),
   buildRequestSignal: vi.fn(() => new AbortController().signal),
 }));
 
@@ -38,6 +39,7 @@ const baseConfig: ProviderConfigurations = {
   audnexus: { enabled: false },
   comicvine: { enabled: false, apiKey: '' },
   ranobedb: { enabled: false },
+  kobo: { enabled: false, country: 'us', language: 'en' },
 };
 
 function makeProvider(config: ProviderConfigurations = baseConfig): {
@@ -76,6 +78,20 @@ describe('AudibleProvider', () => {
     expect(mockFetchWithThrottle).not.toHaveBeenCalled();
   });
 
+  it('searches for an ebook when audiobook providers were explicitly requested', async () => {
+    const { provider } = makeProvider();
+    mockFetchWithThrottle.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ products: [{ asin: 'A1', title: 'Dune' }] }),
+    } as unknown as Response);
+
+    const result = await provider.search({ title: 'Dune', isAudiobook: false, includeAudiobookProviders: true });
+
+    expect(mockFetchWithThrottle).toHaveBeenCalled();
+    expect(result).toEqual([{ provider: 'audible', providerId: 'A1', title: 'Dune' }]);
+  });
+
   it('returns empty results when there is no title/author query', async () => {
     const { provider } = makeProvider();
 
@@ -109,6 +125,12 @@ describe('AudibleProvider', () => {
       }),
     );
     expect(mockFetchWithThrottle).toHaveBeenCalledWith(expect.stringContaining('keywords=Dune+Frank+Herbert'), expect.any(Object));
+    expect(mockFetchWithThrottle).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'response_groups=product_desc%2Cproduct_extended_attrs%2Cmedia%2Cproduct_attrs%2Cseries%2Cproduct_plan_details%2Ccategory_ladders%2Crating',
+      ),
+      expect.any(Object),
+    );
     expect(mockBuildRequestSignal).toHaveBeenCalled();
     expect(mockMapAudibleProduct).toHaveBeenCalledTimes(2);
     expect(result).toEqual([
@@ -170,6 +192,14 @@ describe('AudibleProvider', () => {
     expect(mockFetchWithThrottle).toHaveBeenCalledWith(
       expect.stringContaining('/1.0/catalog/products/A1'),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      { acceptedStatuses: [404] },
+    );
+    expect(mockFetchWithThrottle).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'response_groups=product_desc%2Cproduct_extended_attrs%2Cmedia%2Cproduct_attrs%2Cseries%2Cproduct_plan_details%2Ccategory_ladders%2Crating',
+      ),
+      expect.any(Object),
+      { acceptedStatuses: [404] },
     );
   });
 

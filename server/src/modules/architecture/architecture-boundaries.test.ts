@@ -17,11 +17,7 @@ describe('Architecture boundaries', () => {
   const modulesRoot = join(process.cwd(), 'src/modules');
 
   it('prevents controllers from importing repositories directly', async () => {
-    const allowlist = [
-      'src/modules/authors/authors.controller.ts',
-      'src/modules/book-metadata-fetch/book-metadata-fetch.controller.ts',
-      'src/modules/book-dock/book-dock.controller.ts',
-    ].sort();
+    const allowlist = ['src/modules/authors/authors.controller.ts', 'src/modules/book-metadata-fetch/book-metadata-fetch.controller.ts'].sort();
 
     const allFiles = await listFilesRecursive(modulesRoot);
     const controllerFiles = allFiles.filter((file) => file.endsWith('.controller.ts'));
@@ -44,19 +40,20 @@ describe('Architecture boundaries', () => {
       'src/modules/auth/oidc/oidc-group-mapping.service.ts',
       'src/modules/auth/oidc/oidc-state.service.ts',
       'src/modules/authors/author-enrichment-config.service.ts',
+      'src/modules/authors/author-metadata-preferences.service.ts',
       'src/modules/book/book-query-builder.service.ts',
       'src/modules/book-metadata-fetch/book-metadata-fetch-config.service.ts',
-      'src/modules/catalog/catalog.service.ts',
-      'src/modules/cover/cover.service.ts',
       'src/modules/entity-manager/duplicate-compute.service.ts',
+      'src/modules/kobo/services/kobo-analytics-resolver.service.ts',
       'src/modules/kobo/services/kobo-book-access.service.ts',
+      'src/modules/kobo/services/kobo-book-identity.service.ts',
       'src/modules/kobo/services/kobo-device.service.ts',
-      'src/modules/kobo/services/kobo-download.service.ts',
       'src/modules/kobo/services/kobo-reading-state.service.ts',
       'src/modules/kobo/services/kobo-settings.service.ts',
+      'src/modules/kobo/services/kobo-sync-history.service.ts',
       'src/modules/kobo/services/kobo-sync.service.ts',
-      'src/modules/koreader/koreader-chapter-extractor.service.ts',
       'src/modules/metadata/metadata.service.ts',
+      'src/modules/position-converter/epub-dom.service.ts',
       'src/modules/metadata-preferences/metadata-preferences.service.ts',
       'src/modules/metadata-preferences/provider-config.service.ts',
       'src/modules/migration/planner/matching.service.ts',
@@ -67,6 +64,7 @@ describe('Architecture boundaries', () => {
       'src/modules/seed/seed.service.ts',
       'src/modules/book-dock/book-dock-finalize.service.ts',
       'src/modules/book-dock/book-dock.service.ts',
+      'src/modules/book/book-author-sort-key-backfill.service.ts',
       'src/modules/upload/upload-processor.service.ts',
       'src/modules/upload/upload.service.ts',
       'src/modules/app-settings/oidc-group-mapping-admin.service.ts',

@@ -1,14 +1,23 @@
 <script setup lang="ts">
+import ReadAloudDeliverySelect from '@/features/delivery/components/ReadAloudDeliverySelect.vue'
+import { useReadAloudDelivery } from '@/features/delivery/composables/useReadAloudDelivery'
+import type { ReadAloudDeliveryPreference } from '@bookorbit/types'
+import { Button } from '@/components/ui/button'
 import { onMounted, ref, computed, watch } from 'vue'
-import { Plus, Trash2, Copy, Rss, ChevronDown, ChevronUp } from 'lucide-vue-next'
+import { useI18n } from 'vue-i18n'
+import { Plus, Trash2, Copy, Rss, ChevronDown, ChevronUp } from '@lucide/vue'
 import { toast } from 'vue-sonner'
 import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
-import SettingsPageHeader from './SettingsPageHeader.vue'
 import { api } from '@/lib/api'
+import { copyToClipboard } from '@/lib/clipboard'
 import { usePermissions } from '@/features/auth/composables/usePermissions'
 import type { OpdsUser, OpdsSortOrder } from '@bookorbit/types'
 import { useMediaQuery } from '@vueuse/core'
+import { SECRET_INPUT_ATTRS } from '@/lib/secret-input'
 
+const { t } = useI18n()
+const { supported: deliverySupported } = useReadAloudDelivery()
+const createDelivery = ref<ReadAloudDeliveryPreference>('audioless_epub')
 const { hasPermission } = usePermissions()
 const canManageSettings = computed(() => hasPermission('manage_app_settings'))
 
@@ -30,18 +39,18 @@ const isMobile = useMediaQuery('(max-width: 767px)')
 
 const opdsUrl = computed(() => `${window.location.origin}/api/v1/opds`)
 
-const sortOrderOptions: { label: string; value: OpdsSortOrder }[] = [
-  { label: 'Recently Added', value: 'recent' },
-  { label: 'Title (A-Z)', value: 'title_asc' },
-  { label: 'Title (Z-A)', value: 'title_desc' },
-  { label: 'Author (A-Z)', value: 'author_asc' },
-  { label: 'Author (Z-A)', value: 'author_desc' },
-  { label: 'Series (A-Z)', value: 'series_asc' },
-  { label: 'Series (Z-A)', value: 'series_desc' },
-]
+const sortOrderOptions = computed<{ label: string; value: OpdsSortOrder }[]>(() => [
+  { label: t('settings.reader.opds.sortRecent'), value: 'recent' },
+  { label: t('settings.reader.opds.sortTitleAsc'), value: 'title_asc' },
+  { label: t('settings.reader.opds.sortTitleDesc'), value: 'title_desc' },
+  { label: t('settings.reader.opds.sortAuthorAsc'), value: 'author_asc' },
+  { label: t('settings.reader.opds.sortAuthorDesc'), value: 'author_desc' },
+  { label: t('settings.reader.opds.sortSeriesAsc'), value: 'series_asc' },
+  { label: t('settings.reader.opds.sortSeriesDesc'), value: 'series_desc' },
+])
 
 function sortOrderLabel(value: OpdsSortOrder): string {
-  return sortOrderOptions.find((o) => o.value === value)?.label ?? value
+  return sortOrderOptions.value.find((o) => o.value === value)?.label ?? value
 }
 
 onMounted(async () => {
@@ -56,7 +65,7 @@ onMounted(async () => {
       opdsUsers.value = await usersRes.json()
     }
   } catch (e) {
-    error.value = e instanceof Error ? e.message : 'Failed to load'
+    error.value = e instanceof Error ? e.message : t('settings.reader.opds.loadFailed')
   } finally {
     loading.value = false
   }
@@ -72,18 +81,22 @@ async function toggleOpds() {
     })
     if (res.ok) {
       opdsEnabled.value = newVal
-      toast.success(`OPDS server ${newVal ? 'enabled' : 'disabled'}`)
+      toast.success(newVal ? t('settings.reader.opds.serverEnabled') : t('settings.reader.opds.serverDisabled'))
     } else {
-      toast.error('Failed to update OPDS settings')
+      toast.error(t('settings.reader.opds.updateSettingsFailed'))
     }
   } catch {
-    toast.error('Failed to update OPDS settings')
+    toast.error(t('settings.reader.opds.updateSettingsFailed'))
   }
 }
 
 async function copyUrl() {
-  await navigator.clipboard.writeText(opdsUrl.value)
-  toast.success('OPDS URL copied to clipboard')
+  const copied = await copyToClipboard(opdsUrl.value)
+  if (copied) {
+    toast.success(t('settings.reader.opds.urlCopied'))
+  } else {
+    toast.error(t('settings.reader.opds.urlCopyFailed'))
+  }
 }
 
 async function createUser() {
@@ -93,12 +106,17 @@ async function createUser() {
     const res = await api('/api/v1/opds-users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: createUsername.value, password: createPassword.value, sortOrder: createSortOrder.value }),
+      body: JSON.stringify({
+        username: createUsername.value,
+        password: createPassword.value,
+        sortOrder: createSortOrder.value,
+        ...(deliverySupported.value ? { readAloudDelivery: createDelivery.value } : {}),
+      }),
     })
     if (!res.ok) {
       const data = await res.json().catch(() => ({}))
-      createError.value = data.message ?? 'Failed to create OPDS user'
-      toast.error(createError.value ?? 'Failed to create OPDS user')
+      createError.value = data.message ?? t('settings.reader.opds.createUserFailed')
+      toast.error(createError.value ?? t('settings.reader.opds.createUserFailed'))
       return
     }
     const user = await res.json()
@@ -107,12 +125,26 @@ async function createUser() {
     createUsername.value = ''
     createPassword.value = ''
     createSortOrder.value = 'recent'
-    toast.success(`OPDS user "${user.username}" created`)
+    toast.success(t('settings.reader.opds.userCreated', { username: user.username }))
   } catch {
-    toast.error('Failed to create OPDS user')
+    toast.error(t('settings.reader.opds.createUserFailed'))
   } finally {
     creating.value = false
   }
+}
+
+async function updateDelivery(user: OpdsUser, readAloudDelivery: ReadAloudDeliveryPreference) {
+  const res = await api(`/api/v1/opds-users/${user.id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ readAloudDelivery }),
+  })
+  if (!res.ok) {
+    toast.error(t('settings.reader.opds.updateSettingsFailed'))
+    return
+  }
+  const updated: OpdsUser = await res.json()
+  opdsUsers.value = opdsUsers.value.map((profile) => (profile.id === user.id ? updated : profile))
 }
 
 async function updateSortOrder(user: OpdsUser, sortOrder: OpdsSortOrder) {
@@ -126,12 +158,12 @@ async function updateSortOrder(user: OpdsUser, sortOrder: OpdsSortOrder) {
       const updated = await res.json()
       const idx = opdsUsers.value.findIndex((u) => u.id === user.id)
       if (idx >= 0) opdsUsers.value[idx] = updated
-      toast.success(`Sort order updated for "${user.username}"`)
+      toast.success(t('settings.reader.opds.sortOrderUpdated', { username: user.username }))
     } else {
-      toast.error('Failed to update sort order')
+      toast.error(t('settings.reader.opds.updateSortFailed'))
     }
   } catch {
-    toast.error('Failed to update sort order')
+    toast.error(t('settings.reader.opds.updateSortFailed'))
   }
 }
 
@@ -142,15 +174,17 @@ function cancelCreate() {
 
 async function deleteUser(user: OpdsUser) {
   try {
-    const res = await api(`/api/v1/opds-users/${user.id}`, { method: 'DELETE' })
+    const res = await api(`/api/v1/opds-users/${user.id}`, {
+      method: 'DELETE',
+    })
     if (res.ok) {
       opdsUsers.value = opdsUsers.value.filter((u) => u.id !== user.id)
-      toast.success(`OPDS user "${user.username}" deleted`)
+      toast.success(t('settings.reader.opds.userDeleted', { username: user.username }))
     } else {
-      toast.error('Failed to delete OPDS user')
+      toast.error(t('settings.reader.opds.deleteUserFailed'))
     }
   } catch {
-    toast.error('Failed to delete OPDS user')
+    toast.error(t('settings.reader.opds.deleteUserFailed'))
   }
 }
 
@@ -176,8 +210,12 @@ function userDetailsOpen(id: number) {
 }
 
 async function copyValue(value: string, label: string) {
-  await navigator.clipboard.writeText(value)
-  toast.success(`${label} copied`)
+  const copied = await copyToClipboard(value)
+  if (copied) {
+    toast.success(t('settings.reader.opds.labelCopied', { label }))
+  } else {
+    toast.error(t('settings.reader.opds.copyLabelFailed', { label: label.toLowerCase() }))
+  }
 }
 
 watch(
@@ -187,34 +225,37 @@ watch(
   },
   { immediate: true },
 )
+function beginCreate() {
+  showCreateForm.value = true
+}
+
+function toggleHelp() {
+  helpOpen.value = !helpOpen.value
+}
+
+function cancelDelete() {
+  deleteConfirmUser.value = null
+}
 </script>
 
 <template>
-  <SettingsPageHeader
-    class="hidden md:flex"
-    title="OPDS"
-    subtitle="Connect OPDS-compatible reading apps like KOReader or Thorium Reader to your library."
-  />
-  <div class="md:hidden px-1">
-    <h1 class="text-xl font-semibold tracking-tight text-foreground">OPDS</h1>
-    <p
-      class="mt-1 text-sm text-muted-foreground leading-5 overflow-hidden text-ellipsis [display:-webkit-box] [-webkit-line-clamp:2] [-webkit-box-orient:vertical]"
-    >
-      Connect OPDS-compatible reading apps like KOReader or Thorium Reader to your library.
-    </p>
+  <div v-if="loading" class="settings-loading-state">
+    {{ t('common.loading') }}
   </div>
-
-  <div v-if="loading" class="mt-5 md:mt-0 text-sm text-muted-foreground">Loading...</div>
-  <div v-else-if="error" class="text-sm text-destructive">{{ error }}</div>
+  <div v-else-if="error" class="settings-error-state">{{ error }}</div>
   <template v-else>
     <!-- Server Toggle -->
     <div v-if="canManageSettings" class="mb-6">
-      <p class="settings-group-label">Server</p>
-      <div class="border border-border rounded-lg overflow-hidden shadow-xs">
+      <p class="settings-group-label">{{ t('settings.reader.opds.server') }}</p>
+      <div class="settings-card">
         <div class="flex flex-col gap-3 px-4 py-3.5 bg-card md:flex-row md:items-center md:justify-between md:px-5 md:py-4">
           <div class="min-w-0">
-            <p class="settings-label">OPDS Catalog Server</p>
-            <p class="settings-hint">Allow OPDS clients to browse and download books</p>
+            <p class="settings-label">
+              {{ t('settings.reader.opds.catalogServer') }}
+            </p>
+            <p class="settings-hint">
+              {{ t('settings.reader.opds.catalogServerHint') }}
+            </p>
           </div>
           <ToggleSwitch :model-value="opdsEnabled" class="self-start md:self-auto" @update:model-value="toggleOpds()" />
         </div>
@@ -223,140 +264,154 @@ watch(
 
     <!-- Endpoint URL -->
     <div v-if="opdsEnabled" class="mb-6">
-      <p class="settings-group-label">Endpoint</p>
-      <div class="border border-border rounded-lg overflow-hidden shadow-xs">
+      <p class="settings-group-label">
+        {{ t('settings.reader.opds.endpoint') }}
+      </p>
+      <div class="settings-card">
         <div class="flex flex-col md:flex-row md:items-center gap-2 px-4 py-3.5 md:px-5 md:py-4 bg-card">
           <Rss :size="14" class="text-muted-foreground shrink-0" />
           <input :value="opdsUrl" readonly class="flex-1 text-sm bg-transparent text-foreground outline-none select-all min-w-0 truncate" />
-          <button
-            class="w-full md:w-auto flex items-center justify-center gap-1.5 px-3 py-2 md:py-1.5 text-xs font-medium rounded-md border border-border bg-background hover:bg-muted transition-colors shrink-0"
-            @click="copyUrl()"
-          >
+          <Button variant="outline" size="sm" class="w-full md:w-auto shrink-0" @click="copyUrl">
             <Copy :size="12" />
-            Copy
-          </button>
+            {{ t('settings.reader.opds.copy') }}
+          </Button>
         </div>
       </div>
     </div>
 
     <!-- OPDS Users -->
     <div v-if="opdsEnabled" class="mb-6">
-      <div class="hidden md:flex items-center justify-between mb-3">
-        <p class="settings-group-label mb-0">OPDS Accounts</p>
-        <button
-          v-if="!showCreateForm"
-          class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
-          @click="showCreateForm = true"
-        >
+      <div class="hidden items-center justify-between mb-2 md:flex">
+        <p class="settings-group-label mb-0">
+          {{ t('settings.reader.opds.accounts') }}
+        </p>
+        <Button size="sm" v-if="!showCreateForm" @click="beginCreate">
           <Plus :size="12" />
-          Add
-        </button>
+          {{ t('settings.reader.opds.add') }}
+        </Button>
       </div>
       <div class="md:hidden flex items-center justify-between mb-2">
-        <p class="settings-group-label mb-0">OPDS Accounts</p>
+        <p class="settings-group-label mb-0">
+          {{ t('settings.reader.opds.accounts') }}
+        </p>
       </div>
       <div v-if="!showCreateForm" class="md:hidden sticky top-0 z-20 border border-border/60 bg-card/95 backdrop-blur rounded-lg px-3 py-2 mb-3">
-        <button
-          class="w-full min-h-10 flex items-center justify-center gap-1.5 px-3 text-sm font-medium rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
-          @click="showCreateForm = true"
-        >
+        <Button size="sm" class="w-full min-h-10" @click="beginCreate">
           <Plus :size="13" />
-          Add account
-        </button>
+          {{ t('settings.reader.opds.addAccount') }}
+        </Button>
       </div>
 
       <!-- Create form -->
       <div v-if="showCreateForm" class="border border-border rounded-lg p-4 md:p-5 bg-card mb-4 space-y-4 shadow-xs">
         <div>
-          <label class="block text-xs font-medium text-muted-foreground mb-1.5">Username</label>
-          <input v-model="createUsername" type="text" placeholder="e.g. koreader" class="input-field w-full" />
+          <label class="block text-xs font-medium text-muted-foreground mb-1.5">{{ t('settings.reader.opds.username') }}</label>
+          <input v-model="createUsername" type="text" :placeholder="t('settings.reader.opds.usernamePlaceholder')" class="input-field w-full" />
         </div>
         <div>
-          <label class="block text-xs font-medium text-muted-foreground mb-1.5">Password</label>
-          <input v-model="createPassword" type="password" placeholder="Min 8 characters" class="input-field w-full" />
+          <label class="block text-xs font-medium text-muted-foreground mb-1.5">{{ t('settings.reader.opds.password') }}</label>
+          <input
+            v-model="createPassword"
+            v-bind="SECRET_INPUT_ATTRS"
+            type="text"
+            :placeholder="t('settings.reader.opds.passwordPlaceholder')"
+            class="input-field input-secret w-full"
+          />
         </div>
         <div>
-          <label class="block text-xs font-medium text-muted-foreground mb-1.5">Default Sort</label>
+          <label class="block text-xs font-medium text-muted-foreground mb-1.5">{{ t('settings.reader.opds.defaultSort') }}</label>
           <select v-model="createSortOrder" class="select-field w-full">
-            <option v-for="opt in sortOrderOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            <option v-for="opt in sortOrderOptions" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
           </select>
         </div>
-        <div v-if="createError" class="text-xs text-destructive">{{ createError }}</div>
+        <ReadAloudDeliverySelect v-if="deliverySupported" v-model="createDelivery" />
+        <div v-if="createError" class="text-xs text-destructive">
+          {{ createError }}
+        </div>
         <div class="hidden md:flex items-center gap-2 pt-1">
-          <button
-            class="px-4 py-2 text-xs font-medium rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50"
-            :disabled="creating || !createUsername || !createPassword"
-            @click="createUser()"
-          >
-            {{ creating ? 'Creating...' : 'Create' }}
-          </button>
-          <button
-            class="px-4 py-2 text-xs font-medium rounded-md border border-border bg-background text-foreground hover:bg-muted transition-colors"
-            @click="cancelCreate()"
-          >
-            Cancel
-          </button>
+          <Button size="sm" :disabled="creating || !createUsername || !createPassword" @click="createUser">
+            {{ creating ? t('settings.reader.opds.creating') : t('settings.reader.opds.create') }}
+          </Button>
+          <Button variant="outline" size="sm" @click="cancelCreate">
+            {{ t('common.cancel') }}
+          </Button>
         </div>
         <div class="md:hidden sticky bottom-2 z-20 border border-border/60 bg-card/95 backdrop-blur rounded-lg px-3 py-2">
           <div class="flex items-center gap-2">
-            <button
-              class="settings-btn-primary flex-1 min-h-10 justify-center"
-              :disabled="creating || !createUsername || !createPassword"
-              @click="createUser()"
-            >
-              {{ creating ? 'Creating...' : 'Create' }}
-            </button>
-            <button
-              class="rounded-md border border-border px-3 min-h-10 text-sm text-foreground hover:bg-muted transition-colors"
-              @click="cancelCreate()"
-            >
-              Cancel
-            </button>
+            <Button size="sm" class="flex-1 min-h-10" :disabled="creating || !createUsername || !createPassword" @click="createUser" type="button">
+              {{ creating ? t('settings.reader.opds.creating') : t('settings.reader.opds.create') }}
+            </Button>
+            <Button variant="outline" size="sm" class="min-h-10" @click="cancelCreate">
+              {{ t('common.cancel') }}
+            </Button>
           </div>
         </div>
       </div>
 
       <!-- Users list -->
       <div v-if="opdsUsers.length === 0 && !showCreateForm" class="border border-border rounded-lg px-5 py-8 bg-card text-center shadow-xs">
-        <p class="text-sm text-muted-foreground">No OPDS accounts yet. Create one to start using OPDS clients.</p>
+        <p class="text-sm text-muted-foreground">
+          {{ t('settings.reader.opds.noAccounts') }}
+        </p>
       </div>
-      <div v-else-if="opdsUsers.length > 0" class="border border-border rounded-lg overflow-hidden divide-y divide-border shadow-xs">
-        <div v-for="user in opdsUsers" :key="user.id" class="px-4 py-3.5 bg-card space-y-3 md:flex md:items-center md:gap-3 md:space-y-0 md:px-5">
-          <div class="flex-1 min-w-0">
-            <p class="settings-label truncate">{{ user.username }}</p>
-            <p class="settings-hint" :class="userDetailsOpen(user.id) ? '' : 'line-clamp-1'">{{ sortOrderLabel(user.sortOrder) }}</p>
+      <div v-else-if="opdsUsers.length > 0" class="settings-card">
+        <div v-for="user in opdsUsers" :key="user.id" class="px-4 py-3.5 bg-card space-y-3 md:px-5">
+          <div class="space-y-3 md:flex md:items-center md:gap-3 md:space-y-0">
+            <div class="flex-1 min-w-0">
+              <p class="settings-label truncate">{{ user.username }}</p>
+              <p class="settings-hint" :class="userDetailsOpen(user.id) ? '' : 'line-clamp-1'">
+                {{ sortOrderLabel(user.sortOrder) }}
+              </p>
+            </div>
+            <div class="flex items-center gap-2">
+              <select
+                :value="user.sortOrder"
+                :aria-label="t('settings.reader.opds.sortLabel')"
+                class="select-field text-xs h-9 md:h-auto py-1 w-full md:w-auto"
+                @change="updateSortOrder(user, ($event.target as HTMLSelectElement).value as OpdsSortOrder)"
+              >
+                <option v-for="opt in sortOrderOptions" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+              <Button
+                variant="destructive-ghost"
+                size="icon-sm"
+                class="hidden md:flex"
+                :aria-label="t('common.delete')"
+                @click="requestDeleteUser(user)"
+              >
+                <Trash2 :size="14" />
+              </Button>
+            </div>
           </div>
-          <div class="flex items-center gap-2">
-            <select
-              :value="user.sortOrder"
-              class="select-field text-xs h-9 md:h-auto py-1 w-full md:w-auto"
-              @change="updateSortOrder(user, ($event.target as HTMLSelectElement).value as OpdsSortOrder)"
-            >
-              <option v-for="opt in sortOrderOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-            </select>
-            <button
-              class="hidden md:flex items-center justify-center w-8 h-8 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
-              @click="requestDeleteUser(user)"
-            >
-              <Trash2 :size="14" />
-            </button>
-          </div>
+          <ReadAloudDeliverySelect
+            v-if="deliverySupported"
+            :model-value="user.readAloudDelivery"
+            @update:model-value="updateDelivery(user, $event)"
+          />
           <div class="md:hidden flex items-center gap-3 text-xs">
-            <button class="text-primary hover:underline" @click="toggleUserDetails(user.id)">
-              {{ userDetailsOpen(user.id) ? 'Hide details' : 'Show details' }}
-            </button>
-            <button class="text-muted-foreground hover:text-foreground" @click="copyValue(user.username, 'Username')">Copy username</button>
-            <button class="text-destructive hover:underline" @click="requestDeleteUser(user)">Delete</button>
+            <Button variant="link" size="sm" class="h-auto p-0" @click="toggleUserDetails(user.id)">
+              {{ userDetailsOpen(user.id) ? t('settings.reader.opds.hideDetails') : t('settings.reader.opds.showDetails') }}
+            </Button>
+            <Button variant="ghost" size="sm" @click="copyValue(user.username, t('settings.reader.opds.usernameLabel'))">
+              {{ t('settings.reader.opds.copyUsername') }}
+            </Button>
+            <Button variant="destructive-ghost" size="sm" @click="requestDeleteUser(user)">
+              {{ t('common.delete') }}
+            </Button>
           </div>
           <div
             v-if="userDetailsOpen(user.id)"
             class="md:hidden rounded-md border border-border bg-background px-3 py-2 text-xs text-muted-foreground"
           >
             <div class="grid grid-cols-[4.5rem_1fr] gap-y-1.5 gap-x-2">
-              <span class="text-muted-foreground/80">Username</span>
-              <span class="font-mono text-foreground/90 break-all">{{ user.username }}</span>
-              <span class="text-muted-foreground/80">Sort</span>
-              <span class="text-foreground/90">{{ sortOrderLabel(user.sortOrder) }}</span>
+              <span class="text-muted-foreground">{{ t('settings.reader.opds.usernameLabel') }}</span>
+              <span class="font-mono text-foreground break-all">{{ user.username }}</span>
+              <span class="text-muted-foreground">{{ t('settings.reader.opds.sortLabel') }}</span>
+              <span class="text-foreground">{{ sortOrderLabel(user.sortOrder) }}</span>
             </div>
           </div>
         </div>
@@ -364,13 +419,15 @@ watch(
     </div>
 
     <div v-if="opdsEnabled" class="border border-border rounded-lg bg-card/50 shadow-xs">
-      <button class="w-full flex items-center justify-between gap-2 p-4 text-left" @click="helpOpen = !helpOpen">
-        <p class="text-xs font-semibold text-muted-foreground uppercase tracking-wider">OPDS Notes</p>
+      <button class="w-full flex items-center justify-between gap-2 p-4 text-left" @click="toggleHelp">
+        <p class="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+          {{ t('settings.reader.opds.notes') }}
+        </p>
         <ChevronUp v-if="helpOpen" :size="14" class="text-muted-foreground" />
         <ChevronDown v-else :size="14" class="text-muted-foreground" />
       </button>
       <p v-if="helpOpen" class="px-4 pb-4 text-xs text-muted-foreground">
-        Use OPDS accounts in reader apps. Keep credentials private and rotate passwords if shared accidentally.
+        {{ t('settings.reader.opds.notesBody') }}
       </p>
     </div>
 
@@ -379,23 +436,25 @@ watch(
       class="fixed inset-0 z-[70] flex items-end justify-center md:items-center md:px-4"
       @click.self="deleteConfirmUser = null"
     >
-      <button class="absolute inset-0 bg-black/45" @click="deleteConfirmUser = null" />
+      <button class="absolute inset-0 bg-scrim" @click="cancelDelete" />
       <div class="relative w-full rounded-t-lg border border-border bg-card p-4 shadow-xl md:max-w-md md:rounded-lg md:p-5">
-        <p class="text-base font-semibold text-foreground">Delete OPDS account?</p>
-        <p class="mt-1 text-sm text-muted-foreground">Delete "{{ deleteConfirmUser.username }}". This action cannot be undone.</p>
+        <p class="text-base font-semibold text-foreground">
+          {{ t('settings.reader.opds.deleteConfirmTitle') }}
+        </p>
+        <p class="mt-1 text-sm text-muted-foreground">
+          {{
+            t('settings.reader.opds.deleteConfirmBody', {
+              username: deleteConfirmUser.username,
+            })
+          }}
+        </p>
         <div class="mt-4 flex items-center justify-end gap-2">
-          <button
-            class="rounded-md border border-border px-3 py-2 text-sm text-foreground hover:bg-muted transition-colors"
-            @click="deleteConfirmUser = null"
-          >
-            Cancel
-          </button>
-          <button
-            class="rounded-md bg-destructive px-3 py-2 text-sm font-medium text-destructive-foreground hover:bg-destructive/90"
-            @click="confirmDeleteUser"
-          >
-            Delete
-          </button>
+          <Button variant="outline" size="sm" @click="cancelDelete">
+            {{ t('common.cancel') }}
+          </Button>
+          <Button variant="destructive" size="sm" @click="confirmDeleteUser">
+            {{ t('common.delete') }}
+          </Button>
         </div>
       </div>
     </div>

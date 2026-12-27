@@ -1,13 +1,47 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { createPinia, setActivePinia } from 'pinia'
-import { defineComponent, h, nextTick } from 'vue'
-import type { PDFViewerConfig } from '@embedpdf/vue-pdf-viewer'
+import { onUnmounted, ref } from 'vue'
+import type { PdfReaderSettings } from '@bookorbit/types'
+
+const mockRouterBack = vi.fn<() => void>()
+const mockRouterReplace = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+const mockRoute = {
+  params: { bookId: '42', fileId: '101' },
+  query: {} as Record<string, string>,
+}
+
+vi.mock('vue-router', () => ({
+  useRoute: () => mockRoute,
+  useRouter: () => ({ back: mockRouterBack, replace: mockRouterReplace }),
+}))
+
+vi.mock('vue-sonner', () => ({ toast: { error: vi.fn<(message: string) => void>() } }))
+
+const mockApi = vi.hoisted(() => vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>())
+vi.mock('@/lib/api', () => ({ api: mockApi }))
+
+const mockSettingsLoad = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+const mockUpdateBookSettings = vi.fn<(patch: Partial<PdfReaderSettings>) => void>()
+const mockEffective = ref<PdfReaderSettings>({
+  scrollMode: 'page' as const,
+  spread: 'none' as const,
+  zoomMode: 'fit-page' as const,
+  customScale: 1,
+  rotation: 0,
+})
+
+vi.mock('../../shared/composables/useReaderSettings', () => ({
+  useReaderSettings: () => ({
+    load: mockSettingsLoad,
+    effective: mockEffective,
+    updateBookSettings: mockUpdateBookSettings,
+  }),
+}))
 
 const mockProgressLoad = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
-const mockProgressSave = vi.fn<() => void>()
-const mockProgressPageNumber = { value: 5 }
-const mockProgressPercentage = { value: 25 }
+const mockProgressSave = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+const mockProgressPageNumber = ref<number | null>(5)
+const mockProgressPercentage = ref(25)
 
 vi.mock('../../shared/composables/useReaderProgress', () => ({
   useReaderProgress: () => ({
@@ -18,314 +52,285 @@ vi.mock('../../shared/composables/useReaderProgress', () => ({
   }),
 }))
 
-const mockSettingsLoad = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
-const mockUpdateBookSettings = vi.fn<() => void>()
-const mockEffective = {
-  value: {
-    scrollMode: 'vertical' as string,
-    spread: 'none' as string,
-    zoomMode: 'fit-page' as string,
-    customScale: 1.0,
-    rotation: 0 as number,
-  },
-}
-
-vi.mock('../../shared/composables/useReaderSettings', () => ({
-  useReaderSettings: () => ({
-    load: mockSettingsLoad,
-    updateBookSettings: mockUpdateBookSettings,
-    effective: mockEffective,
-  }),
-}))
-
 const mockOnActivity = vi.fn<() => void>()
+type SessionSnapshot = { percentage: number; pageNumber?: number | null }
+const sessionEndSnapshots: SessionSnapshot[] = []
+// Like the real composable, the session ends from an unmounted hook registered before the view's own.
 vi.mock('../../shared/composables/useReadingSession', () => ({
-  useReadingSession: () => ({
-    onActivity: mockOnActivity,
-  }),
+  useReadingSession: (_fileId: number, getProgress: () => SessionSnapshot) => {
+    onUnmounted(() => sessionEndSnapshots.push(getProgress()))
+    return {
+      onActivity: mockOnActivity,
+      elapsedMinutes: ref(0),
+    }
+  },
 }))
 
-vi.mock('@/lib/api', () => ({
-  getAccessToken: () => 'test-token-abc',
+const mockCreatePdfEngine = vi.hoisted(() => vi.fn<() => unknown>())
+vi.mock('../pdf-engine', () => ({ createPdfEngine: mockCreatePdfEngine }))
+
+const mockStagePlugin = vi.hoisted(() => vi.fn<(options: Record<string, unknown>) => unknown>((options) => ({ id: 'stage', options })))
+vi.mock('@embedpdf/vue/stage', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@embedpdf/vue/stage')>()),
+  stagePlugin: mockStagePlugin,
 }))
 
-let capturedConfig: PDFViewerConfig | null = null
-let readyCallback: ((registry: unknown) => void) | null = null
-let initCallback: ((container: unknown) => void) | null = null
+const viewer = vi.hoisted(() => ({ mounts: 0, startError: null as Error | null }))
+vi.mock('@embedpdf/vue/runtime', async (importOriginal) => {
+  const { defineComponent: define, h: create } = await import('vue')
+  return {
+    ...(await importOriginal<typeof import('@embedpdf/vue/runtime')>()),
+    Viewer: define({
+      name: 'Viewer',
+      props: ['engine', 'plugins', 'initialDocuments'],
+      setup(_, { slots }) {
+        viewer.mounts += 1
+        return () => create('div', { class: 'mock-viewer' }, viewer.startError ? slots.error?.({ error: viewer.startError }) : slots.default?.())
+      },
+    }),
+  }
+})
 
-vi.mock('@embedpdf/vue-pdf-viewer', () => ({
-  PDFViewer: defineComponent({
-    props: ['config'],
-    emits: ['ready', 'init'],
-    setup(props, { emit }) {
-      capturedConfig = props.config
-      readyCallback = (registry: unknown) => emit('ready', registry)
-      initCallback = (container: unknown) => emit('init', container)
-      return () => h('div', { class: 'mock-pdf-viewer' })
-    },
-  }),
-  ScrollPlugin: { id: 'scroll' },
-  ScrollStrategy: { Vertical: 'vertical', Horizontal: 'horizontal' },
-  SpreadMode: { None: 'none', Odd: 'odd', Even: 'even' },
-  ZoomMode: { Automatic: 'automatic', FitPage: 'fit-page', FitWidth: 'fit-width' },
-}))
-
-// Must import AFTER mocks are set up
 const { default: PdfV4ReaderView } = await import('../PdfV4ReaderView.vue')
 
 describe('PdfV4ReaderView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    capturedConfig = null
-    readyCallback = null
-    initCallback = null
-    document.documentElement.className = ''
-    localStorage.clear()
-    setActivePinia(createPinia())
+    mockSettingsLoad.mockResolvedValue(undefined)
+    mockApi.mockReset()
+    mockApi.mockImplementation(async () => new Response(new Uint8Array([37, 80, 68, 70]), { status: 200 }))
+    viewer.mounts = 0
+    viewer.startError = null
+    mockRoute.query = {}
+    sessionEndSnapshots.length = 0
+    mockProgressPageNumber.value = 5
+    mockProgressPercentage.value = 25
+    mockEffective.value = {
+      scrollMode: 'page',
+      spread: 'none',
+      zoomMode: 'fit-page',
+      customScale: 1,
+      rotation: 0,
+    }
   })
 
-  async function mountComponent() {
-    const pinia = createPinia()
+  async function mountReader(peekMode = false) {
     const wrapper = mount(PdfV4ReaderView, {
-      props: { bookId: 42, fileId: 101 },
-      global: { plugins: [pinia] },
+      props: { bookId: 42, fileId: 101, peekMode },
+      global: {
+        stubs: {
+          PdfReaderContent: {
+            name: 'PdfReaderContent',
+            props: ['bookId', 'fileId', 'initialPage', 'initialPercentage', 'settings', 'peekMode'],
+            emits: ['back', 'pageChange', 'retry', 'settingsChange', 'startReading'],
+            template: '<div class="mock-reader-content" />',
+          },
+        },
+      },
     })
     await flushPromises()
-    await nextTick()
     return wrapper
   }
 
-  describe('initialization', () => {
-    it('loads book settings on mount', async () => {
-      await mountComponent()
-      expect(mockSettingsLoad).toHaveBeenCalled()
-    })
+  it('loads settings and progress before rendering document content', async () => {
+    const wrapper = await mountReader()
 
-    it('renders viewer only after config is ready', async () => {
-      const wrapper = await mountComponent()
-      expect(wrapper.find('.mock-pdf-viewer').exists()).toBe(true)
-    })
+    expect(mockSettingsLoad).toHaveBeenCalledOnce()
+    expect(mockProgressLoad).toHaveBeenCalledOnce()
+    expect(wrapper.find('.mock-reader-content').exists()).toBe(true)
   })
 
-  describe('config construction', () => {
-    it('sets tabBar to never', async () => {
-      await mountComponent()
-      expect(capturedConfig?.tabBar).toBe('never')
-    })
+  it('hands the fetched file to a viewer that owns its engine', async () => {
+    const wrapper = await mountReader()
 
-    it('disables annotation, signature, form, print, export, insert, and redaction categories', async () => {
-      await mountComponent()
-      expect(capturedConfig?.disabledCategories).toEqual(
-        expect.arrayContaining(['annotation', 'signature', 'form', 'document-print', 'export', 'insert', 'redaction']),
-      )
-    })
-
-    it('includes auth header in document request options', async () => {
-      await mountComponent()
-      const docs = capturedConfig?.documentManager?.initialDocuments
-      expect(docs).toHaveLength(1)
-      const doc = docs?.[0] as Record<string, unknown> | undefined
-      expect((doc?.requestOptions as Record<string, unknown>)?.headers).toEqual({
-        Authorization: 'Bearer test-token-abc',
-      })
-    })
-
-    it('sets document URL using fileId prop', async () => {
-      await mountComponent()
-      const docs = capturedConfig?.documentManager?.initialDocuments
-      const doc = docs?.[0] as Record<string, unknown> | undefined
-      expect(doc?.url).toBe('/api/v1/books/files/101/serve')
-    })
-
-    it('maps scroll mode from settings', async () => {
-      mockEffective.value.scrollMode = 'horizontal'
-      await mountComponent()
-      expect(capturedConfig?.scroll?.defaultStrategy).toBe('horizontal')
-      mockEffective.value.scrollMode = 'vertical'
-    })
-
-    it('maps spread mode from settings', async () => {
-      mockEffective.value.spread = 'odd'
-      await mountComponent()
-      expect(capturedConfig?.spread?.defaultSpreadMode).toBe('odd')
-      mockEffective.value.spread = 'none'
-    })
-
-    it('maps fit-page zoom from settings', async () => {
-      mockEffective.value.zoomMode = 'fit-page'
-      await mountComponent()
-      expect(capturedConfig?.zoom?.defaultZoomLevel).toBe('fit-page')
-    })
-
-    it('maps custom zoom scale from settings', async () => {
-      mockEffective.value.zoomMode = 'custom'
-      mockEffective.value.customScale = 1.5
-      await mountComponent()
-      expect(capturedConfig?.zoom?.defaultZoomLevel).toBe(1.5)
-      mockEffective.value.zoomMode = 'fit-page'
-      mockEffective.value.customScale = 1.0
-    })
+    const viewerProps = wrapper.getComponent({ name: 'Viewer' }).props()
+    expect(viewerProps.engine).toBe(mockCreatePdfEngine)
+    expect(viewerProps.initialDocuments).toEqual([{ source: { kind: 'bytes', bytes: new Uint8Array([37, 80, 68, 70]) }, name: 'PDF' }])
+    expect(mockApi).toHaveBeenCalledWith('/api/v1/books/files/101/serve', { signal: expect.any(AbortSignal) })
   })
 
-  describe('theme configuration', () => {
-    it('sets light preference when not in dark mode', async () => {
-      localStorage.setItem('theme', JSON.stringify('light'))
-      await mountComponent()
-      expect(capturedConfig?.theme?.preference).toBe('light')
-    })
+  it('shows a recoverable error when the PDF response is unsuccessful', async () => {
+    mockApi.mockResolvedValueOnce(new Response(null, { status: 503 }))
 
-    it('sets dark preference when in dark mode', async () => {
-      document.documentElement.classList.add('dark')
-      await mountComponent()
-      expect(capturedConfig?.theme?.preference).toBe('dark')
-    })
+    const wrapper = await mountReader()
 
-    it('includes accent color overrides from theme store', async () => {
-      await mountComponent()
-      expect(capturedConfig?.theme?.light?.accent?.primary).toBeDefined()
-      expect(capturedConfig?.theme?.dark?.accent?.primary).toBeDefined()
-      expect(capturedConfig?.theme?.light?.accent?.primary).toBe(capturedConfig?.theme?.dark?.accent?.primary)
-    })
-
-    it('syncs theme on class attribute change via setTheme', async () => {
-      const mockSetTheme = vi.fn<() => void>()
-      const mockContainer = { setTheme: mockSetTheme }
-
-      await mountComponent()
-      initCallback?.(mockContainer)
-
-      const mockRegistry = {
-        getPlugin: () => ({
-          provides: () => ({
-            onLayoutReady: () => () => {},
-            onPageChange: () => () => {},
-            onStateChange: () => () => {},
-            scrollToPage: vi.fn<() => void>(),
-          }),
-        }),
-      }
-      readyCallback?.(mockRegistry)
-      await flushPromises()
-
-      document.documentElement.classList.add('dark')
-      await flushPromises()
-      await new Promise((r) => setTimeout(r, 50))
-
-      expect(mockSetTheme).toHaveBeenCalledWith(expect.objectContaining({ preference: 'dark' }))
-    })
+    expect(wrapper.text()).toContain('The PDF request failed with status 503.')
+    expect(wrapper.text()).toContain('Retry')
   })
 
-  describe('progress tracking', () => {
-    it('loads progress when viewer becomes ready', async () => {
-      await mountComponent()
-      const mockRegistry = {
-        getPlugin: () => ({
-          provides: () => ({
-            onLayoutReady: vi.fn<() => void>(),
-            onPageChange: vi.fn<() => void>(),
-            onStateChange: vi.fn<() => void>(),
-          }),
-        }),
-      }
-      readyCallback?.(mockRegistry)
-      await flushPromises()
-      expect(mockProgressLoad).toHaveBeenCalled()
-    })
+  it('rejects an empty PDF response instead of mounting a zero-page document', async () => {
+    mockApi.mockResolvedValueOnce(new Response(null, { status: 200 }))
 
-    it('scrolls to saved page on layout ready', async () => {
-      const mockScrollToPage = vi.fn<() => void>()
-      const layoutReadyHandlers: ((event: { isInitial: boolean; totalPages: number }) => void)[] = []
-      const mockRegistry = {
-        getPlugin: () => ({
-          provides: () => ({
-            onLayoutReady: (handler: (e: { isInitial: boolean; totalPages: number }) => void) => {
-              layoutReadyHandlers.push(handler)
-              return () => {}
-            },
-            onPageChange: () => () => {},
-            onStateChange: () => () => {},
-            scrollToPage: mockScrollToPage,
-          }),
-        }),
-      }
+    const wrapper = await mountReader()
 
-      await mountComponent()
-      readyCallback?.(mockRegistry)
-      await flushPromises()
-
-      layoutReadyHandlers[0]?.({ isInitial: true, totalPages: 20 })
-      expect(mockScrollToPage).toHaveBeenCalledWith({ pageNumber: 5 })
-    })
-
-    it('does not scroll if saved page is 1', async () => {
-      mockProgressPageNumber.value = 1
-      const mockScrollToPage = vi.fn<() => void>()
-      const layoutReadyHandlers: ((event: { isInitial: boolean; totalPages: number }) => void)[] = []
-      const mockRegistry = {
-        getPlugin: () => ({
-          provides: () => ({
-            onLayoutReady: (handler: (e: { isInitial: boolean; totalPages: number }) => void) => {
-              layoutReadyHandlers.push(handler)
-              return () => {}
-            },
-            onPageChange: () => () => {},
-            onStateChange: () => () => {},
-            scrollToPage: mockScrollToPage,
-          }),
-        }),
-      }
-
-      await mountComponent()
-      readyCallback?.(mockRegistry)
-      await flushPromises()
-
-      layoutReadyHandlers[0]?.({ isInitial: true, totalPages: 20 })
-      expect(mockScrollToPage).not.toHaveBeenCalled()
-      mockProgressPageNumber.value = 5
-    })
-
-    it('calls onActivity on page change', async () => {
-      const pageChangeHandlers: ((event: { pageNumber: number; totalPages: number }) => void)[] = []
-      const mockRegistry = {
-        getPlugin: () => ({
-          provides: () => ({
-            onLayoutReady: () => () => {},
-            onPageChange: (handler: (e: { pageNumber: number; totalPages: number }) => void) => {
-              pageChangeHandlers.push(handler)
-              return () => {}
-            },
-            onStateChange: () => () => {},
-            scrollToPage: vi.fn<() => void>(),
-          }),
-        }),
-      }
-
-      await mountComponent()
-      readyCallback?.(mockRegistry)
-      await flushPromises()
-
-      pageChangeHandlers[0]?.({ pageNumber: 3, totalPages: 10 })
-      expect(mockOnActivity).toHaveBeenCalled()
-    })
+    expect(wrapper.text()).toContain('The PDF request returned an empty document.')
+    expect(wrapper.find('.mock-viewer').exists()).toBe(false)
   })
 
-  describe('cleanup', () => {
-    it('disconnects mutation observer on unmount', async () => {
-      const wrapper = await mountComponent()
-      const mockRegistry = {
-        getPlugin: () => ({
-          provides: () => ({
-            onLayoutReady: () => () => {},
-            onPageChange: () => () => {},
-            onStateChange: () => () => {},
-            scrollToPage: vi.fn<() => void>(),
-          }),
-        }),
-      }
-      readyCallback?.(mockRegistry)
-      await flushPromises()
+  it('refetches the PDF into a new viewer when document content requests recovery', async () => {
+    const wrapper = await mountReader()
+    mockApi.mockClear()
 
-      expect(() => wrapper.unmount()).not.toThrow()
-    })
+    wrapper.getComponent({ name: 'PdfReaderContent' }).vm.$emit('retry')
+    await flushPromises()
+
+    expect(mockApi).toHaveBeenCalledOnce()
+    expect(viewer.mounts).toBe(2)
+    expect(wrapper.find('.mock-reader-content').exists()).toBe(true)
+  })
+
+  it('offers a retry when the viewer cannot start its engine', async () => {
+    viewer.startError = new Error('WebAssembly unavailable')
+    const wrapper = await mountReader()
+
+    expect(wrapper.text()).toContain('WebAssembly unavailable')
+    mockApi.mockClear()
+    viewer.startError = null
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Retry')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(mockApi).toHaveBeenCalledOnce()
+    expect(wrapper.find('.mock-reader-content').exists()).toBe(true)
+  })
+
+  it('shows a recoverable error when reader state fails to load', async () => {
+    mockSettingsLoad.mockRejectedValueOnce(new Error('Settings unavailable'))
+
+    const wrapper = await mountReader()
+
+    expect(wrapper.text()).toContain('Unable to open this PDF')
+    expect(wrapper.text()).toContain('Settings unavailable')
+    expect(wrapper.text()).toContain('Retry')
+    expect(wrapper.find('.mock-viewer').exists()).toBe(false)
+  })
+
+  it('maps persisted layout settings into the Stage configuration', async () => {
+    mockEffective.value = {
+      scrollMode: 'horizontal',
+      spread: 'odd',
+      zoomMode: 'fit-width',
+      customScale: 1.5,
+      rotation: 90,
+    }
+    await mountReader()
+
+    expect(mockStagePlugin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        flow: 'continuous',
+        layout: 'horizontal',
+        spread: 'odd',
+        zoom: { mode: 'fit-width' },
+        viewRotation: 90,
+        viewUnitsPerPoint: 1,
+      }),
+    )
+  })
+
+  it('opens at a saved custom zoom and lets a responsive rule drive the automatic spread', async () => {
+    mockEffective.value = {
+      scrollMode: 'page',
+      spread: 'auto',
+      zoomMode: 'custom',
+      customScale: 1.5,
+      rotation: 0,
+    }
+    await mountReader()
+
+    const options = mockStagePlugin.mock.calls[0]?.[0] as { flow: string; spread: string; zoom: unknown; responsive: { name?: string }[] }
+    expect(options.flow).toBe('paged')
+    expect(options.spread).toBe('none')
+    expect(options.zoom).toEqual({ level: 1.5 })
+    expect(options.responsive.map((rule) => rule.name)).toEqual(['compact', 'auto-spread'])
+  })
+
+  it('uses a deep-linked page before saved progress', async () => {
+    mockRoute.query = { page: '12' }
+    const wrapper = await mountReader()
+
+    expect(wrapper.getComponent({ name: 'PdfReaderContent' }).props('initialPage')).toBe(12)
+  })
+
+  it('opens at a saved page number before its percentage', async () => {
+    const wrapper = await mountReader()
+
+    expect(wrapper.getComponent({ name: 'PdfReaderContent' }).props('initialPage')).toBe(5)
+  })
+
+  it('passes a percentage-only position through for the page estimate', async () => {
+    mockProgressPageNumber.value = null
+    mockProgressPercentage.value = 37.5
+    const wrapper = await mountReader()
+
+    const content = wrapper.getComponent({ name: 'PdfReaderContent' })
+    expect(content.props('initialPage')).toBeNull()
+    expect(content.props('initialPercentage')).toBe(37.5)
+  })
+
+  it('treats a zero page number as no page so the percentage still places the reader', async () => {
+    mockProgressPageNumber.value = 0
+    mockProgressPercentage.value = 60
+    const wrapper = await mountReader()
+
+    expect(wrapper.getComponent({ name: 'PdfReaderContent' }).props('initialPage')).toBeNull()
+  })
+
+  it('does not write progress for the page the reader opened on', async () => {
+    vi.useFakeTimers()
+    mockProgressPageNumber.value = null
+    mockProgressPercentage.value = 37.5
+    const wrapper = await mountReader()
+    wrapper.getComponent({ name: 'PdfReaderContent' }).vm.$emit('pageChange', 4, 10, true)
+    await vi.advanceTimersByTimeAsync(2000)
+    wrapper.unmount()
+
+    expect(mockProgressSave).not.toHaveBeenCalled()
+    expect(mockProgressPageNumber.value).toBe(4)
+    expect(mockProgressPercentage.value).toBe(40)
+    vi.useRealTimers()
+  })
+
+  it('flushes a debounced page turn before the reading session ends', async () => {
+    vi.useFakeTimers()
+    const wrapper = await mountReader()
+    wrapper.getComponent({ name: 'PdfReaderContent' }).vm.$emit('pageChange', 8, 20)
+    await vi.advanceTimersByTimeAsync(500)
+    wrapper.unmount()
+
+    expect(sessionEndSnapshots).toEqual([{ percentage: 40, pageNumber: 8 }])
+    expect(mockProgressSave).toHaveBeenCalledOnce()
+    vi.useRealTimers()
+  })
+
+  it('debounces page progress saves', async () => {
+    vi.useFakeTimers()
+    const wrapper = await mountReader()
+    wrapper.getComponent({ name: 'PdfReaderContent' }).vm.$emit('pageChange', 8, 20)
+    await vi.advanceTimersByTimeAsync(2000)
+
+    expect(mockProgressPageNumber.value).toBe(8)
+    expect(mockProgressPercentage.value).toBe(40)
+    expect(mockProgressSave).toHaveBeenCalledOnce()
+    expect(mockOnActivity).toHaveBeenCalledOnce()
+    vi.useRealTimers()
+  })
+
+  it('keeps peek mode out of tracked progress and starts reading on request', async () => {
+    const wrapper = await mountReader(true)
+    wrapper.getComponent({ name: 'PdfReaderContent' }).vm.$emit('startReading')
+    await flushPromises()
+
+    expect(mockRouterReplace).toHaveBeenCalledWith({ name: 'reader', params: mockRoute.params, query: {} })
+    expect(mockProgressSave).toHaveBeenCalledOnce()
+    expect(mockOnActivity).toHaveBeenCalledOnce()
+  })
+
+  it('routes back from the BookOrbit reader shell', async () => {
+    const wrapper = await mountReader()
+    wrapper.getComponent({ name: 'PdfReaderContent' }).vm.$emit('back')
+    expect(mockRouterBack).toHaveBeenCalledOnce()
   })
 })

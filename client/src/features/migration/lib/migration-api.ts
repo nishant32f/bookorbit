@@ -77,6 +77,7 @@ export interface MigrationRunReport {
       counts: {
         statuses: number
         fileProgress: number
+        readingSessions: number
         bookmarks: number
         annotations: number
         shelves: number
@@ -193,6 +194,17 @@ export function validateSourceById(sourceId: number) {
   )
 }
 
+export async function resetSource(sourceId: number) {
+  const res = await api(`/api/v1/migration/sources/${sourceId}`, { method: 'DELETE' })
+  if (res.ok) return
+  const payload = await res.json().catch(() => ({}))
+  const message =
+    payload && typeof payload === 'object' && 'message' in payload && typeof payload.message === 'string'
+      ? payload.message
+      : 'Failed to reset migration setup'
+  throw new Error(message)
+}
+
 export function suggestUserMappings(sourceId: number) {
   return api(`/api/v1/migration/sources/${sourceId}/user-mapping-suggestions`).then((res) =>
     expectJson<{ sourceId: number; generatedAt: string; suggestions: MappingSuggestion[] }>(res, 'Failed to load user mapping suggestions'),
@@ -213,7 +225,7 @@ export function validatePathMappings(
 export function createProfile(payload: {
   sourceId: number
   name: string
-  userMappings: Array<{ sourceUserId: string; targetUserId: number }>
+  userMappings: Array<{ sourceUserId: string; targetUserId: number | null }>
   pathMappings?: Array<{ sourcePrefix: string; targetPrefix: string }>
   scope?: Record<string, unknown>
 }) {

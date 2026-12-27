@@ -1,39 +1,21 @@
 import { ref } from 'vue'
 import { api } from '@/lib/api'
-import type { BookDetail, ComicMetadataFields } from '@bookorbit/types'
+import type { BookDetail, BookMetadataRefreshPreviewFields, BookMetadataRefreshPreviewResponse, MetadataCacheUsage } from '@bookorbit/types'
+import { i18n } from '@/i18n'
+import { showCacheFallbackToast } from '@/features/metadata-cache/lib/cache-feedback'
+import { splitMetadataCacheUsage, usageFallbackProviders, type WithMetadataCacheUsage } from '@/features/metadata-cache/lib/metadata-cache'
+import { metadataProviderLabel } from '../lib/metadata-refresh-feedback'
 import { useCoverVersions } from './useCoverVersions'
 import { useRefreshingBooks } from './useRefreshingBooks'
 import { toast } from 'vue-sonner'
 
-export interface MetadataRefreshPreview {
-  title?: string | null
-  subtitle?: string | null
-  description?: string | null
-  authors?: string[]
-  genres?: string[]
-  publisher?: string | null
-  publishedYear?: number | null
-  language?: string | null
-  pageCount?: number | null
-  seriesName?: string | null
-  seriesIndex?: number | null
-  coverUrl?: string
-  googleBooksId?: string | null
-  goodreadsId?: string | null
-  amazonId?: string | null
-  hardcoverId?: string | null
-  openLibraryId?: string | null
-  itunesId?: string | null
-  audibleId?: string | null
-  comicvineId?: string | null
-  ranobedbId?: string | null
-  audioMetadata?: {
-    narrators?: string[]
-    durationSeconds?: number | null
-    abridged?: boolean | null
-    chapters?: { title: string; startMs: number; durationMs?: number | null }[]
-  }
-  comicMetadata?: ComicMetadataFields
+export type MetadataRefreshPreview = BookMetadataRefreshPreviewFields
+export type MetadataRefreshPreviewResult = BookMetadataRefreshPreviewResponse
+
+export interface MetadataRefreshResult {
+  detail: BookDetail
+  /** Providers the refresh could not reach live and answered from saved results instead. */
+  metadataCache: MetadataCacheUsage | null
 }
 
 export function useRefreshMetadata() {
@@ -57,24 +39,31 @@ export function useRefreshMetadata() {
     }
   }
 
-  async function refreshAndSave(bookId: number): Promise<BookDetail | null> {
-    return callRefresh<BookDetail>(bookId, false)
+  async function refreshWithUsage(bookId: number): Promise<MetadataRefreshResult | null> {
+    const response = await callRefresh<WithMetadataCacheUsage<BookDetail>>(bookId, false)
+    if (!response) return null
+    const { value, usage } = splitMetadataCacheUsage(response)
+    return { detail: value, metadataCache: usage }
   }
 
-  async function previewRefresh(bookId: number): Promise<MetadataRefreshPreview | null> {
-    return callRefresh<MetadataRefreshPreview>(bookId, true)
+  async function refreshAndSave(bookId: number): Promise<BookDetail | null> {
+    return (await refreshWithUsage(bookId))?.detail ?? null
+  }
+
+  async function previewRefresh(bookId: number): Promise<MetadataRefreshPreviewResult | null> {
+    return callRefresh<MetadataRefreshPreviewResult>(bookId, true)
   }
 
   async function refreshWithFeedback(bookId: number): Promise<BookDetail | null> {
-    const updated = await refreshAndSave(bookId)
-    if (updated) {
-      bumpVersion(bookId)
-      toast.success('Metadata refreshed')
-      return updated
-    } else {
-      toast.error('Metadata refresh failed')
+    const result = await refreshWithUsage(bookId)
+    if (!result) {
+      toast.error(i18n.global.t('book.refreshMetadata.failed'))
       return null
     }
+    bumpVersion(bookId)
+    toast.success(i18n.global.t('book.refreshMetadata.success'))
+    showCacheFallbackToast(usageFallbackProviders(result.metadataCache), metadataProviderLabel)
+    return result.detail
   }
 
   return { refreshing, refreshAndSave, previewRefresh, refreshWithFeedback }

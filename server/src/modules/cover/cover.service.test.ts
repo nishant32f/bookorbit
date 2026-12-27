@@ -1,10 +1,9 @@
 import { type LookupAddress, lookup } from 'dns/promises';
-import { mkdir, readdir, readFile, unlink, writeFile } from 'fs/promises';
+import { BadRequestException } from '@nestjs/common';
 import type { CoverSearchResult } from '@bookorbit/types';
 
 import type { RequestUser } from '../../common/types/request-user';
-import { coverDirPath, generateThumbnail, imageExt } from '../metadata/lib/cover';
-import { COVER_CUSTOM_FILE_PREFIX, COVER_PROXY_MAX_IMAGE_BYTES, COVER_PROXY_USER_AGENT, COVER_THUMBNAIL_FILE_NAME } from './constants';
+import { COVER_PROXY_MAX_IMAGE_BYTES, COVER_PROXY_USER_AGENT } from './constants';
 import { CoverService } from './cover.service';
 import type { CoverProviderRegistry } from './provider-registry';
 import { DUCKDUCKGO_PROVIDER_KEY, ITUNES_PROVIDER_KEY } from './providers/cover-provider';
@@ -12,20 +11,6 @@ import { EMPTY_CONTENT_FILTER_RULES } from '@bookorbit/types';
 
 vi.mock('dns/promises', () => ({
   lookup: vi.fn(),
-}));
-
-vi.mock('fs/promises', () => ({
-  mkdir: vi.fn(),
-  readdir: vi.fn(),
-  readFile: vi.fn(),
-  writeFile: vi.fn(),
-  unlink: vi.fn(),
-}));
-
-vi.mock('../metadata/lib/cover', () => ({
-  coverDirPath: vi.fn(),
-  generateThumbnail: vi.fn(),
-  imageExt: vi.fn(),
 }));
 
 function makeResult(url: string, previewUrl: string): CoverSearchResult {
@@ -94,34 +79,33 @@ function makeUser(overrides: Partial<RequestUser> = {}): RequestUser {
 }
 
 function createService(providerRegistry: CoverProviderRegistry, options?: { assertFieldsUnlocked?: ReturnType<typeof vi.fn> }): CoverService {
-  return new CoverService(
-    {} as never,
-    { findLibraryIdByBookId: vi.fn().mockResolvedValue(7) } as never,
-    { assertFieldsUnlocked: options?.assertFieldsUnlocked ?? vi.fn().mockResolvedValue(undefined) } as never,
-    { scheduleWrite: vi.fn() } as never,
-    { verifyUserAccess: vi.fn().mockResolvedValue(undefined) } as never,
-    { get: vi.fn().mockReturnValue('/tmp/books') } as never,
-    providerRegistry,
-  );
+  return createMutationService({ ...options, providerRegistry }).service;
 }
 
-function createMutationService(options?: { assertFieldsUnlocked?: ReturnType<typeof vi.fn> }) {
-  const onConflictDoUpdate = vi.fn().mockResolvedValue(undefined);
-  const values = vi.fn().mockReturnValue({ onConflictDoUpdate });
-  const insert = vi.fn().mockReturnValue({ values });
-  const mockDb = { insert };
+function createMutationService(options?: { assertFieldsUnlocked?: ReturnType<typeof vi.fn>; providerRegistry?: CoverProviderRegistry }) {
+  const scoreService = {
+    calculateAndSave: vi.fn().mockResolvedValue(undefined),
+  };
+  const fileWriteService = { scheduleWrite: vi.fn() };
+  const assertFieldsUnlocked = options?.assertFieldsUnlocked ?? vi.fn().mockResolvedValue(undefined);
+  const coverStore = {
+    chooseWriteMedium: vi.fn().mockResolvedValue('ebook'),
+    faceMediumFor: vi.fn().mockResolvedValue('ebook'),
+    saveCustom: vi.fn().mockResolvedValue(true),
+    revert: vi.fn().mockResolvedValue('extracted'),
+  };
 
   const service = new CoverService(
-    mockDb as never,
     { findLibraryIdByBookId: vi.fn().mockResolvedValue(7) } as never,
-    { assertFieldsUnlocked: options?.assertFieldsUnlocked ?? vi.fn().mockResolvedValue(undefined) } as never,
-    { scheduleWrite: vi.fn() } as never,
-    { verifyUserAccess: vi.fn().mockResolvedValue(undefined) } as never,
-    { get: vi.fn().mockReturnValue('/tmp/books') } as never,
-    { select: vi.fn().mockReturnValue([]) } as unknown as CoverProviderRegistry,
+    { assertFieldsUnlocked } as never,
+    fileWriteService as never,
+    { verifyAccess: vi.fn().mockResolvedValue(undefined), verifyAccessLevel: vi.fn().mockResolvedValue(undefined) } as never,
+    options?.providerRegistry ?? ({ select: vi.fn().mockReturnValue([]) } as unknown as CoverProviderRegistry),
+    scoreService as never,
+    coverStore as never,
   );
 
-  return { service, mockDb };
+  return { service, scoreService, fileWriteService, assertFieldsUnlocked, coverStore };
 }
 
 describe('CoverService', () => {
@@ -130,6 +114,7 @@ describe('CoverService', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    vi.clearAllMocks();
     lookupMock.mockReset();
     lookupMock.mockResolvedValue([{ address: '93.184.216.34', family: 4 } as LookupAddress]);
     fetchMock = vi.fn();
@@ -288,15 +273,15 @@ describe('CoverService', () => {
 
     it('rejects localhost and private hosts', async () => {
       const service = createProxyService();
-      await expect(service.proxyImage('http://127.0.0.1/cover.jpg')).rejects.toThrow('URL host is not allowed');
-      await expect(service.proxyImage('https://localhost/cover.jpg')).rejects.toThrow('URL host is not allowed');
+      await expect(service.proxyImage('http://127.0.0.1/cover.jpg')).rejects.toThrow('URL resolves to a private or local address');
+      await expect(service.proxyImage('https://localhost/cover.jpg')).rejects.toThrow('URL resolves to a private or local address');
     });
 
     it('rejects domains that resolve to private addresses', async () => {
       const service = createProxyService();
       lookupMock.mockResolvedValueOnce([{ address: '10.0.0.7', family: 4 } as LookupAddress]);
 
-      await expect(service.proxyImage('https://internal.example.com/cover.jpg')).rejects.toThrow('URL host is not allowed');
+      await expect(service.proxyImage('https://internal.example.com/cover.jpg')).rejects.toThrow('URL resolves to a private or local address');
     });
 
     it('rejects non-image responses', async () => {
@@ -374,13 +359,13 @@ describe('CoverService', () => {
         ['100.127.255.255', 'CGN upper bound'],
       ])('rejects IPv4 literal %s (%s)', async (ip) => {
         const service = createProxyService();
-        await expect(service.proxyImage(`http://${ip}/cover.jpg`)).rejects.toThrow('URL host is not allowed');
+        await expect(service.proxyImage(`http://${ip}/cover.jpg`)).rejects.toThrow('URL resolves to a private or local address');
         expect(fetchMock).not.toHaveBeenCalled();
       });
 
       it('rejects multicast IPv4 address', async () => {
         const service = createProxyService();
-        await expect(service.proxyImage('http://224.0.0.1/cover.jpg')).rejects.toThrow('URL host is not allowed');
+        await expect(service.proxyImage('http://224.0.0.1/cover.jpg')).rejects.toThrow('URL resolves to a private or local address');
       });
 
       it.each([
@@ -390,7 +375,7 @@ describe('CoverService', () => {
         ['fe80::1', 'link-local'],
       ])('rejects IPv6 literal %s (%s)', async (ip) => {
         const service = createProxyService();
-        await expect(service.proxyImage(`http://[${ip}]/cover.jpg`)).rejects.toThrow('URL host is not allowed');
+        await expect(service.proxyImage(`http://[${ip}]/cover.jpg`)).rejects.toThrow('URL resolves to a private or local address');
         expect(fetchMock).not.toHaveBeenCalled();
       });
 
@@ -398,17 +383,17 @@ describe('CoverService', () => {
         const service = createProxyService();
         lookupMock.mockResolvedValueOnce([{ address: '::ffff:10.0.0.1', family: 6 } as LookupAddress]);
 
-        await expect(service.proxyImage('https://sneaky.example.com/cover.jpg')).rejects.toThrow('URL host is not allowed');
+        await expect(service.proxyImage('https://sneaky.example.com/cover.jpg')).rejects.toThrow('URL resolves to a private or local address');
       });
 
       it('rejects .localhost domains', async () => {
         const service = createProxyService();
-        await expect(service.proxyImage('http://evil.localhost/cover.jpg')).rejects.toThrow('URL host is not allowed');
+        await expect(service.proxyImage('http://evil.localhost/cover.jpg')).rejects.toThrow('URL resolves to a private or local address');
       });
 
       it('rejects .local domains', async () => {
         const service = createProxyService();
-        await expect(service.proxyImage('http://printer.local/cover.jpg')).rejects.toThrow('URL host is not allowed');
+        await expect(service.proxyImage('http://printer.local/cover.jpg')).rejects.toThrow('URL resolves to a private or local address');
       });
 
       it('rejects when DNS resolves to mixed private+public', async () => {
@@ -418,97 +403,144 @@ describe('CoverService', () => {
           { address: '10.0.0.1', family: 4 },
         ] as LookupAddress[]);
 
-        await expect(service.proxyImage('https://mixed.example.com/cover.jpg')).rejects.toThrow('URL host is not allowed');
+        await expect(service.proxyImage('https://mixed.example.com/cover.jpg')).rejects.toThrow('URL resolves to a private or local address');
       });
 
       it('rejects redirect to private host', async () => {
         const service = createProxyService();
         fetchMock.mockResolvedValueOnce(makeRedirectResponse('http://10.0.0.1/internal'));
 
-        await expect(service.proxyImage('https://covers.example.com/start')).rejects.toThrow('URL host is not allowed');
+        await expect(service.proxyImage('https://covers.example.com/start')).rejects.toThrow('URL resolves to a private or local address');
       });
     });
   });
 
   describe('manual cover mutations', () => {
-    it('blocks upload when cover is locked', async () => {
+    it('blocks upload when the chosen slot is locked', async () => {
       const assertFieldsUnlocked = vi.fn().mockRejectedValue(new Error('locked'));
-      const service = createService({ select: vi.fn().mockReturnValue([]) } as unknown as CoverProviderRegistry, { assertFieldsUnlocked });
+      const { service, coverStore } = createMutationService({ assertFieldsUnlocked });
 
       await expect(service.uploadCover(12, Buffer.from('img'), 'image/png', makeUser())).rejects.toThrow('locked');
 
+      expect(coverStore.chooseWriteMedium).toHaveBeenCalledWith(12);
       expect(assertFieldsUnlocked).toHaveBeenCalledWith(12, ['cover']);
+      expect(coverStore.saveCustom).not.toHaveBeenCalled();
     });
 
-    it('blocks URL upload when cover is locked', async () => {
+    it('checks the audio cover lock for an upload into the audio slot', async () => {
       const assertFieldsUnlocked = vi.fn().mockRejectedValue(new Error('locked'));
-      const service = createService({ select: vi.fn().mockReturnValue([]) } as unknown as CoverProviderRegistry, { assertFieldsUnlocked });
+      const { service, coverStore } = createMutationService({ assertFieldsUnlocked });
 
-      await expect(service.uploadCoverFromUrl(12, 'https://example.com/cover.jpg', makeUser())).rejects.toThrow('locked');
+      await expect(service.uploadCover(12, Buffer.from('img'), 'image/png', makeUser(), 'audio')).rejects.toThrow('locked');
+
+      expect(coverStore.chooseWriteMedium).not.toHaveBeenCalled();
+      expect(assertFieldsUnlocked).toHaveBeenCalledWith(12, ['audioCover']);
+    });
+
+    it('checks a requested slot lock before fetching a URL upload', async () => {
+      const assertFieldsUnlocked = vi.fn().mockRejectedValue(new Error('locked'));
+      const { service, coverStore } = createMutationService({ assertFieldsUnlocked });
+
+      await expect(service.uploadCoverFromUrl(12, 'https://example.com/cover.jpg', makeUser(), 'ebook')).rejects.toThrow('locked');
 
       expect(fetchMock).not.toHaveBeenCalled();
       expect(assertFieldsUnlocked).toHaveBeenCalledWith(12, ['cover']);
+      expect(coverStore.saveCustom).not.toHaveBeenCalled();
     });
 
-    it('blocks delete when cover is locked', async () => {
+    it('puts an upload that names no slot in the face slot, whatever its shape, checking that lock before fetching', async () => {
       const assertFieldsUnlocked = vi.fn().mockRejectedValue(new Error('locked'));
-      const service = createService({ select: vi.fn().mockReturnValue([]) } as unknown as CoverProviderRegistry, { assertFieldsUnlocked });
+      const { service, coverStore } = createMutationService({ assertFieldsUnlocked });
+      coverStore.chooseWriteMedium.mockResolvedValue('audio');
+
+      await expect(service.uploadCoverFromUrl(12, 'https://example.com/cover.jpg', makeUser())).rejects.toThrow('locked');
+
+      expect(coverStore.chooseWriteMedium).toHaveBeenCalledWith(12);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(assertFieldsUnlocked).toHaveBeenCalledTimes(1);
+      expect(assertFieldsUnlocked).toHaveBeenCalledWith(12, ['audioCover']);
+      expect(coverStore.saveCustom).not.toHaveBeenCalled();
+    });
+
+    it('saves a URL upload into the chosen slot', async () => {
+      const { service, coverStore, scoreService, fileWriteService } = createMutationService();
+      fetchMock.mockResolvedValueOnce(makeImageResponse(Buffer.from('remote'), 'image/png'));
+
+      await service.uploadCoverFromUrl(12, 'https://example.com/cover.png', makeUser());
+
+      expect(coverStore.saveCustom).toHaveBeenCalledWith(12, 'ebook', Buffer.from('remote'));
+      expect(scoreService.calculateAndSave).toHaveBeenCalledWith(12);
+      expect(fileWriteService.scheduleWrite).toHaveBeenCalledWith(12, 'auto', 1);
+    });
+
+    it('blocks delete when the face slot is locked', async () => {
+      const assertFieldsUnlocked = vi.fn().mockRejectedValue(new Error('locked'));
+      const { service, coverStore } = createMutationService({ assertFieldsUnlocked });
 
       await expect(service.deleteCover(12, makeUser())).rejects.toThrow('locked');
 
+      expect(coverStore.faceMediumFor).toHaveBeenCalledWith(12);
       expect(assertFieldsUnlocked).toHaveBeenCalledWith(12, ['cover']);
+      expect(coverStore.revert).not.toHaveBeenCalled();
     });
 
     it('rejects non-image mimetype on upload', async () => {
-      const { service } = createMutationService();
+      const { service, coverStore } = createMutationService();
 
       await expect(service.uploadCover(12, Buffer.from('img'), 'text/plain', makeUser())).rejects.toThrow('File must be an image');
+      expect(coverStore.saveCustom).not.toHaveBeenCalled();
     });
 
-    it('saves custom cover file and thumbnail when unlocked', async () => {
-      const { service } = createMutationService();
+    it('saves the custom cover into the chosen slot when unlocked', async () => {
+      const { service, coverStore, scoreService, fileWriteService } = createMutationService();
+      const source = Buffer.from('image-data');
 
-      vi.mocked(coverDirPath).mockReturnValue('/tmp/books/covers/12');
-      vi.mocked(imageExt).mockReturnValue('jpg');
-      vi.mocked(generateThumbnail).mockResolvedValue(Buffer.from('thumb'));
-      vi.mocked(readdir).mockResolvedValue([] as never);
-      vi.mocked(mkdir).mockResolvedValue(undefined as never);
-      vi.mocked(writeFile).mockResolvedValue(undefined);
+      await service.uploadCover(12, source, 'image/jpeg', makeUser());
 
-      await service.uploadCover(12, Buffer.from('image-data'), 'image/jpeg', makeUser());
-
-      expect(mkdir).toHaveBeenCalledWith('/tmp/books/covers/12', { recursive: true });
-      expect(writeFile).toHaveBeenCalledTimes(2);
-      expect(writeFile).toHaveBeenCalledWith(`/tmp/books/covers/12/${COVER_CUSTOM_FILE_PREFIX}jpg`, Buffer.from('image-data'));
-      expect(writeFile).toHaveBeenCalledWith(`/tmp/books/covers/12/${COVER_THUMBNAIL_FILE_NAME}`, Buffer.from('thumb'));
+      expect(coverStore.saveCustom).toHaveBeenCalledWith(12, 'ebook', source);
+      expect(scoreService.calculateAndSave).toHaveBeenCalledWith(12);
+      expect(fileWriteService.scheduleWrite).toHaveBeenCalledWith(12, 'auto', 1);
     });
 
-    it('removes custom cover and restores extracted if available', async () => {
-      const { service } = createMutationService();
+    it('propagates an invalid image from the store without scoring or scheduling a write', async () => {
+      const { service, coverStore, scoreService, fileWriteService } = createMutationService();
+      coverStore.saveCustom.mockRejectedValue(new BadRequestException('Invalid image file'));
 
-      vi.mocked(coverDirPath).mockReturnValue('/tmp/books/covers/12');
-      vi.mocked(readdir).mockResolvedValue(['cover_custom.jpg', 'cover_extracted.png'] as never);
-      vi.mocked(readFile).mockResolvedValue(Buffer.from('extracted-img'));
-      vi.mocked(generateThumbnail).mockResolvedValue(Buffer.from('thumb'));
-      vi.mocked(unlink).mockResolvedValue(undefined);
-      vi.mocked(writeFile).mockResolvedValue(undefined);
+      await expect(service.uploadCover(12, Buffer.from('invalid'), 'image/jpeg', makeUser())).rejects.toThrow('Invalid image file');
 
-      const result = await service.deleteCover(12, makeUser());
+      expect(scoreService.calculateAndSave).not.toHaveBeenCalled();
+      expect(fileWriteService.scheduleWrite).not.toHaveBeenCalled();
+    });
+
+    it('propagates score persistence failures after saving the cover', async () => {
+      const { service, coverStore, scoreService } = createMutationService();
+      scoreService.calculateAndSave.mockRejectedValue(new Error('score failed'));
+
+      await expect(service.uploadCover(12, Buffer.from('image-data'), 'image/jpeg', makeUser())).rejects.toThrow('score failed');
+      expect(coverStore.saveCustom).toHaveBeenCalled();
+    });
+
+    it('reverts the requested slot and schedules a write when a cover remains', async () => {
+      const { service, coverStore, scoreService, fileWriteService } = createMutationService();
+
+      const result = await service.deleteCover(12, makeUser(), 'audio');
 
       expect(result).toBe('extracted');
-      expect(unlink).toHaveBeenCalledWith('/tmp/books/covers/12/cover_custom.jpg');
+      expect(coverStore.faceMediumFor).not.toHaveBeenCalled();
+      expect(coverStore.revert).toHaveBeenCalledWith(12, 'audio');
+      expect(scoreService.calculateAndSave).toHaveBeenCalledWith(12);
+      expect(fileWriteService.scheduleWrite).toHaveBeenCalledWith(12, 'auto', 1);
     });
 
-    it('returns null when no extracted cover exists after delete', async () => {
-      const { service } = createMutationService();
-
-      vi.mocked(coverDirPath).mockReturnValue('/tmp/books/covers/12');
-      vi.mocked(readdir).mockResolvedValue(['cover_custom.jpg'] as never);
-      vi.mocked(unlink).mockResolvedValue(undefined);
+    it('returns null and schedules no write when no cover remains after delete', async () => {
+      const { service, coverStore, fileWriteService } = createMutationService();
+      coverStore.revert.mockResolvedValue(null);
 
       const result = await service.deleteCover(12, makeUser());
 
       expect(result).toBeNull();
+      expect(coverStore.revert).toHaveBeenCalledWith(12, 'ebook');
+      expect(fileWriteService.scheduleWrite).not.toHaveBeenCalled();
     });
   });
 });

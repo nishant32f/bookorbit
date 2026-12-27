@@ -1,53 +1,91 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { SidebarProvider, SidebarInset } from '@/components/ui/sidebar'
 import AppSidebar from '@/components/AppSidebar.vue'
-import AppHeader from '@/components/AppHeader.vue'
+import MobileShellBar from '@/components/MobileShellBar.vue'
+import DatabaseCollationWarning from '@/components/DatabaseCollationWarning.vue'
+import CommandPalette from '@/features/command-palette/components/CommandPalette.vue'
 import BookMetadataFetchWidget from '@/features/book-metadata-fetch/components/BookMetadataFetchWidget.vue'
-import { useThemeStore, BACKGROUND_OPTIONS } from '@/stores/theme'
+import { useAppStyleScope } from '@/composables/useAppStyleScope'
+import { useShellGlowAnchor } from '@/composables/useShellGlowAnchor'
+import { useShellServices } from '@/composables/useShellServices'
+import { useThemeStore } from '@/stores/theme'
 
 const route = useRoute()
 const themeStore = useThemeStore()
+useAppStyleScope()
+useShellServices()
 
-const backgroundClass = computed(() => BACKGROUND_OPTIONS.find((b) => b.id === themeStore.background)?.cssClass ?? '')
+const shellGlow = ref<HTMLElement | null>(null)
+useShellGlowAnchor(shellGlow)
 
 const BOOK_ROUTE_NAMES = new Set(['book-detail'])
-const TABLE_VIEW_ROUTE_NAMES = new Set(['library', 'smartScope', 'collection', 'series', 'series-detail', 'authors'])
+
+/**
+ * The request drawer is a child route of the list, so the list has to stay mounted while the URL
+ * moves under it. Keying on the path would remount it, re-fetch the rows and run the page
+ * transition every time a drawer opened.
+ */
+const REQUEST_ROUTE_NAMES = new Set(['book-requests', 'book-request-detail', 'book-request-releases'])
+
+// Grid views are kept alive so scroll position and virtual list state survive
+// round-trips to the book detail / metadata editor page.
+const GRID_VIEW_NAMES = [
+  'HomeView',
+  'SmartScopeView',
+  'CollectionView',
+  'AuthorsView',
+  'SeriesView',
+  'SeriesDetailView',
+  'MagazinesView',
+  'MagazineDetailView',
+  'TaxonomyIndexView',
+  'TaxonomyView',
+  'AuthorDetailView',
+  'LibrariesView',
+  'SmartScopesView',
+  'CollectionsView',
+  'StatisticsBooksView',
+]
+
 const viewKey = computed(() => {
   const name = String(route.name)
   if (BOOK_ROUTE_NAMES.has(name)) return name
+  if (REQUEST_ROUTE_NAMES.has(name)) return 'requests'
   if (name.startsWith('settings-')) return 'settings'
   if (name.startsWith('tools-')) return 'tools'
+  // The books behind a Library Stats number differ only by the query, so each address is its own page.
+  if (name === 'statistics-books') return route.fullPath
   return route.path
 })
 </script>
 
 <template>
-  <SidebarProvider class="app-shell glow-wrapper min-h-svh" :class="backgroundClass">
+  <SidebarProvider class="app-shell min-h-svh" :class="themeStore.appliedBackgroundClass">
     <AppSidebar />
-    <SidebarInset class="app-shell-inset flex flex-col h-svh overflow-hidden relative bg-transparent pb-3">
-      <!-- 1. Global App Header: Fixed at the top, independent of views -->
-      <AppHeader />
+    <SidebarInset class="app-shell-inset flex flex-col h-svh overflow-hidden relative bg-transparent pb-(--shell-gap)">
+      <div ref="shellGlow" aria-hidden="true" class="shell-glow" />
+      <!-- No global header: the sidebar holds the shell controls. Phones get a slim bar only on
+           pages that do not open with their own title row. -->
+      <MobileShellBar />
+      <DatabaseCollationWarning />
 
-      <!-- 2. Independent View Area: Everything below the header scrolls here -->
-      <div class="app-shell-scroll px-2 sm:px-4 pt-2 flex-1 overflow-y-auto overflow-x-hidden relative scroll-smooth bg-transparent">
+      <!-- Independent View Area: every page scrolls here, without a document-level scrollbar. -->
+      <div
+        class="app-shell-scroll ps-(--shell-content-gutter) pe-(--shell-gap) pt-(--shell-gap) flex-1 overflow-y-auto overflow-x-hidden relative scroll-smooth bg-transparent"
+      >
         <router-view v-slot="{ Component }">
           <Transition name="page" mode="out-in">
-            <div
-              :key="viewKey"
-              :class="{
-                'h-full flex flex-col':
-                  viewKey === 'settings' || viewKey === 'tools' || BOOK_ROUTE_NAMES.has(viewKey) || TABLE_VIEW_ROUTE_NAMES.has(String(route.name)),
-              }"
-            >
-              <component :is="Component" />
-            </div>
+            <KeepAlive :include="GRID_VIEW_NAMES" :max="10">
+              <component :is="Component" :key="viewKey" />
+            </KeepAlive>
           </Transition>
         </router-view>
       </div>
     </SidebarInset>
-    <BookMetadataFetchWidget />
+    <BookMetadataFetchWidget :hide-book-card="route.name === 'settings-metadata-auto-fetch'" />
+    <CommandPalette />
   </SidebarProvider>
 </template>
 

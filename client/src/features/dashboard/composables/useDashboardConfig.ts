@@ -1,19 +1,45 @@
-import { ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
-import { SCROLLER_TYPES, type ScrollerConfig, type ScrollerType } from '@bookorbit/types'
+import { SCROLLER_TYPES, type DashboardShelfConfig, type DashboardShelfLayout, type ScrollerConfig, type ScrollerType } from '@bookorbit/types'
+import { useAuth } from '@/features/auth/composables/useAuth'
+import { usePermissions } from '@/features/auth/composables/usePermissions'
+import { api } from '@/lib/api'
+import { normalizeShelfRows } from '../lib/shelf-rows'
 
 const STORAGE_KEY = 'bookorbit:dashboard:config'
 const MAX_SCROLLERS = 8
 
-export const DEFAULT_SCROLLERS: ScrollerConfig[] = [
-  { id: '2', type: 'recently-added', label: 'Recently Added', enabled: true, order: 1, limit: 20 },
-  { id: '3', type: 'random', label: 'Discover Something New', enabled: true, order: 2, limit: 20 },
-  { id: '1', type: 'continue-reading', label: 'Continue Reading', enabled: true, order: 3, limit: 20 },
-  { id: '5', type: 'continue-listening', label: 'Continue Listening', enabled: true, order: 4, limit: 20 },
-  { id: '6', type: 'want-to-read', label: 'Want to Read', enabled: false, order: 5, limit: 20 },
-  { id: '4', type: 'up-next-in-series', label: 'Up Next in Series', enabled: false, order: 6, limit: 20 },
+export const SHELF_LAYOUT = {
+  WIDE: 'wide',
+  TWO_COLUMNS: 'two-columns',
+} as const
+
+export type { DashboardShelfLayout } from '@bookorbit/types'
+
+/** Where a page is wide enough for it, two shelves share a row until the reader says otherwise. */
+export const DEFAULT_SHELF_LAYOUT: DashboardShelfLayout = SHELF_LAYOUT.TWO_COLUMNS
+
+interface StoredDashboardConfig {
+  scrollers: ScrollerConfig[]
+  shelfLayout: DashboardShelfLayout
+}
+
+/** A config, and whether the reader ever chose its shelves. */
+interface LoadedDashboardConfig extends StoredDashboardConfig {
+  chosen: boolean
+}
+
+export const DEFAULT_SCROLLERS: readonly ScrollerConfig[] = [
+  { id: '3', type: 'random', label: 'Discover Something New', enabled: true, order: 1, limit: 20, rows: 1 },
+  { id: '2', type: 'recently-added', label: 'Recently Added', enabled: true, order: 2, limit: 20, rows: 1 },
+  { id: '1', type: 'continue-reading', label: 'Continue Reading', enabled: true, order: 3, limit: 20, rows: 1 },
+  { id: '5', type: 'continue-listening', label: 'Continue Listening', enabled: true, order: 4, limit: 20, rows: 1 },
+  { id: '6', type: 'want-to-read', label: 'Want to Read', enabled: false, order: 5, limit: 20, rows: 1 },
+  { id: '4', type: 'up-next-in-series', label: 'Up Next in Series', enabled: false, order: 6, limit: 20, rows: 1 },
 ]
 
+// Persisted-only. Shelf headings and the type selector resolve their text from the active
+// locale via useDashboardLabels(); these values just keep stored configs shaped as before.
 export const SCROLLER_LABELS: Record<ScrollerType, string> = {
   'continue-reading': 'Continue Reading',
   'continue-listening': 'Continue Listening',
@@ -24,6 +50,7 @@ export const SCROLLER_LABELS: Record<ScrollerType, string> = {
   'smart-scope': 'Smart Scope',
 }
 
+/** Stored configs can name shelves this client no longer has; those are dropped on read and never written back. */
 const VALID_SCROLLER_TYPES = new Set<ScrollerType>(SCROLLER_TYPES)
 
 function cloneDefaultScrollers(): ScrollerConfig[] {
@@ -36,6 +63,10 @@ function parseStoredScrollers(value: unknown): unknown[] | null {
 
   const { scrollers } = value as { scrollers?: unknown }
   return Array.isArray(scrollers) ? scrollers : null
+}
+
+function normalizeShelfLayout(value: unknown): DashboardShelfLayout {
+  return value === SHELF_LAYOUT.TWO_COLUMNS ? SHELF_LAYOUT.TWO_COLUMNS : SHELF_LAYOUT.WIDE
 }
 
 function normalizeBoolean(value: unknown, fallback: boolean): boolean {
@@ -86,7 +117,9 @@ function normalizeScroller(value: unknown, index: number): ScrollerConfig | null
     enabled: normalizeBoolean(raw.enabled, true),
     order: index + 1,
     limit: normalizePositiveNumber(raw.limit, 20),
+    rows: normalizeShelfRows(raw.rows),
     ...(smartScopeId === undefined ? {} : { smartScopeId }),
+    ...(Number.isInteger(raw.after) && raw.after! >= 0 ? { after: raw.after } : {}),
   }
 }
 
@@ -103,12 +136,20 @@ function normalizeScrollers(value: unknown): ScrollerConfig[] {
   return normalized.length > 0 ? normalized : cloneDefaultScrollers()
 }
 
-function loadConfig(): ScrollerConfig[] {
+function loadConfig(): LoadedDashboardConfig {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    return raw ? normalizeScrollers(JSON.parse(raw)) : cloneDefaultScrollers()
+    if (!raw) return { scrollers: cloneDefaultScrollers(), shelfLayout: DEFAULT_SHELF_LAYOUT, chosen: false }
+
+    const parsed: unknown = JSON.parse(raw)
+    const shelfLayout =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? normalizeShelfLayout((parsed as { shelfLayout?: unknown }).shelfLayout)
+        : SHELF_LAYOUT.WIDE
+
+    return { scrollers: normalizeScrollers(parsed), shelfLayout, chosen: parseStoredScrollers(parsed) !== null }
   } catch {
-    return cloneDefaultScrollers()
+    return { scrollers: cloneDefaultScrollers(), shelfLayout: DEFAULT_SHELF_LAYOUT, chosen: false }
   }
 }
 
@@ -124,22 +165,94 @@ function areScrollersEqual(left: ScrollerConfig[], right: ScrollerConfig[]): boo
       scroller.enabled === other.enabled &&
       scroller.order === other.order &&
       scroller.limit === other.limit &&
-      scroller.smartScopeId === other.smartScopeId
+      scroller.rows === other.rows &&
+      scroller.smartScopeId === other.smartScopeId &&
+      scroller.after === other.after
     )
   })
 }
 
-// Module-level singleton — all callers share the same reactive ref
-const scrollers = ref<ScrollerConfig[]>(loadConfig())
+// Module-level singletons - all callers share the same reactive state
+const initialConfig = loadConfig()
+const scrollers = ref<ScrollerConfig[]>(initialConfig.scrollers)
+const shelfLayout = ref<DashboardShelfLayout>(initialConfig.shelfLayout)
+const shelvesChosen = ref(initialConfig.chosen)
+let hydratedUserId: number | undefined
+let hydratedFromServer = false
 
 export function useDashboardConfig() {
+  const { user } = useAuth()
+  const { isDemoRestrictedAccount } = usePermissions()
+  const syncAcrossSessions = computed(() => !isDemoRestrictedAccount.value && user.value?.settings?.dashboardShelfConfig?.syncAcrossSessions === true)
+
+  watch(
+    () => [user.value?.id, user.value?.settings?.dashboardShelfConfig, isDemoRestrictedAccount.value] as const,
+    ([userId, config, demoRestricted]) => {
+      if (!demoRestricted && config?.syncAcrossSessions === true) {
+        scrollers.value = normalizeScrollers(config.scrollers)
+        shelfLayout.value = normalizeShelfLayout(config.shelfLayout)
+        shelvesChosen.value = Array.isArray(config.scrollers)
+      } else if (hydratedUserId !== userId || hydratedFromServer) {
+        const local = loadConfig()
+        scrollers.value = local.scrollers
+        shelfLayout.value = local.shelfLayout
+        shelvesChosen.value = local.chosen
+      }
+      hydratedUserId = userId
+      hydratedFromServer = !demoRestricted && config?.syncAcrossSessions === true
+    },
+    { immediate: true, flush: 'sync' },
+  )
+
   function save() {
     scrollers.value = normalizeScrollers(scrollers.value)
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(scrollers.value))
+    shelfLayout.value = normalizeShelfLayout(shelfLayout.value)
+    shelvesChosen.value = true
+    if (syncAcrossSessions.value) return
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        scrollers: scrollers.value,
+        shelfLayout: shelfLayout.value,
+      } satisfies StoredDashboardConfig),
+    )
   }
 
   function saveScrollers(newScrollers: ScrollerConfig[]) {
     scrollers.value = normalizeScrollers(newScrollers)
+    save()
+  }
+
+  /** Saves the shelves as arranged, or with null gives them back to the defaults, which keep changing with what there is to show. */
+  async function saveShelfSettings(newScrollers: ScrollerConfig[] | null, newShelfLayout: DashboardShelfLayout, sync = syncAcrossSessions.value) {
+    sync = sync && !isDemoRestrictedAccount.value
+    const nextScrollers = normalizeScrollers(newScrollers)
+    const nextLayout = normalizeShelfLayout(newShelfLayout)
+    if (sync || syncAcrossSessions.value) {
+      const currentUser = user.value
+      if (!currentUser) throw new Error('Sign in to sync dashboard shelves')
+      const config: DashboardShelfConfig = {
+        syncAcrossSessions: sync,
+        ...(newScrollers === null ? {} : { scrollers: nextScrollers }),
+        shelfLayout: nextLayout,
+      }
+      const response = await api('/api/v1/users/me/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ settings: { dashboardShelfConfig: config } }),
+      })
+      if (!response.ok) throw new Error(`Failed to save dashboard shelves: ${response.status}`)
+      if (user.value?.id !== currentUser.id) return
+      user.value = { ...user.value, settings: { ...user.value.settings, dashboardShelfConfig: config } }
+    }
+    if (newScrollers === null) {
+      reset()
+      shelfLayout.value = nextLayout
+      if (nextLayout !== DEFAULT_SHELF_LAYOUT) localStorage.setItem(STORAGE_KEY, JSON.stringify({ shelfLayout: nextLayout }))
+      return
+    }
+    scrollers.value = nextScrollers
+    shelfLayout.value = nextLayout
     save()
   }
 
@@ -154,6 +267,7 @@ export function useDashboardConfig() {
       enabled: true,
       order: scrollers.value.length + 1,
       limit: 20,
+      rows: 1,
     })
     save()
   }
@@ -175,8 +289,21 @@ export function useDashboardConfig() {
 
   function reset() {
     scrollers.value = cloneDefaultScrollers()
+    shelfLayout.value = DEFAULT_SHELF_LAYOUT
+    shelvesChosen.value = false
     localStorage.removeItem(STORAGE_KEY)
   }
 
-  return { scrollers, saveScrollers, addScroller, pruneDeletedSmartScopeScrollers, reset, MAX_SCROLLERS }
+  return {
+    scrollers,
+    shelfLayout,
+    shelvesChosen,
+    syncAcrossSessions,
+    saveScrollers,
+    saveShelfSettings,
+    addScroller,
+    pruneDeletedSmartScopeScrollers,
+    reset,
+    MAX_SCROLLERS,
+  }
 }

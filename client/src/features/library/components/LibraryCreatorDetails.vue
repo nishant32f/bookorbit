@@ -1,14 +1,40 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import * as LucideIcons from 'lucide-vue-next'
-import { Library, Search, X } from 'lucide-vue-next'
-import { RecycleScroller } from 'vue-virtual-scroller'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { Check, Library as LibraryIcon } from '@lucide/vue'
 import type { CoverAspectRatio } from '@bookorbit/types'
+import AppIcon from '@/components/AppIcon.vue'
+import IconPicker from '@/components/IconPicker.vue'
+import LibraryCreatorCard from './LibraryCreatorCard.vue'
 
-const ASPECT_RATIO_OPTIONS: { value: CoverAspectRatio; label: string }[] = [
-  { value: '2/3', label: 'Portrait' },
-  { value: '1/1', label: 'Square' },
+const { t } = useI18n()
+
+/** A short, library-flavoured starting set. Anything else is one click away in the full picker. */
+const SUGGESTED_ICONS = [
+  'Library',
+  'LibraryBig',
+  'BookOpen',
+  'BookOpenText',
+  'BookCopy',
+  'BookMarked',
+  'FolderBookmark',
+  'Bookmark',
+  'BookHeadphones',
+  'Headphones',
+  'AudioLines',
+  'ScrollText',
+  'Newspaper',
+  'GraduationCap',
+  'Feather',
+  'Sparkles',
+  'Swords',
+  'Rocket',
+  'Ghost',
+  'Heart',
+  'Star',
+  'Moon',
+  'Baby',
+  'Layers',
 ]
 
 const props = defineProps<{
@@ -21,140 +47,154 @@ const emit = defineEmits<{
   'update:name': [value: string]
   'update:icon': [value: string | null]
   'update:coverAspectRatio': [value: CoverAspectRatio]
+  'update:pickerOpen': [value: boolean]
 }>()
 
-// ── Icon grid ──────────────────────────────────────────────────────────────
+const iconChoices = computed(() => (props.icon && !SUGGESTED_ICONS.includes(props.icon) ? [props.icon, ...SUGGESTED_ICONS] : SUGGESTED_ICONS))
 
-const ALL_ICONS: string[] = Object.keys(LucideIcons)
-  .filter((k) => /^[A-Z]/.test(k) && !k.endsWith('Icon') && !k.startsWith('Lucide'))
-  .sort()
+const coverOptions = computed<{ value: CoverAspectRatio; title: string; hint: string; tiles: string[] }[]>(() => [
+  {
+    value: '2/3',
+    title: t('library.creator.details.gridShape.tallTitle'),
+    hint: t('library.creator.details.gridShape.tallHint'),
+    tiles: ['var(--format-ebook)', 'var(--format-document)', 'var(--format-audio)'],
+  },
+  {
+    value: '1/1',
+    title: t('library.creator.details.gridShape.squareTitle'),
+    hint: t('library.creator.details.gridShape.squareHint'),
+    tiles: ['var(--format-kindle)', 'var(--format-comic)', 'var(--format-audio)'],
+  },
+])
 
-function getIconComponent(name: string) {
-  return (LucideIcons as Record<string, unknown>)[name]
+function iconLabel(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
 }
 
-const COLS = 10
-const ROW_HEIGHT = 44
-
-const search = ref('')
-
-const filteredIcons = computed(() => {
-  const q = search.value.trim().toLowerCase()
-  return q ? ALL_ICONS.filter((n) => n.toLowerCase().includes(q)) : ALL_ICONS
-})
-
-interface IconRow {
-  id: number
-  icons: string[]
+function updateName(event: Event) {
+  emit('update:name', (event.target as HTMLInputElement).value)
 }
 
-const rows = computed<IconRow[]>(() => {
-  const result: IconRow[] = []
-  const list = filteredIcons.value
-  for (let i = 0; i < list.length; i += COLS) {
-    result.push({ id: i, icons: list.slice(i, i + COLS) })
-  }
-  return result
-})
+function selectIcon(name: string) {
+  emit('update:icon', name)
+}
 
-const selectedIconComponent = computed(() => (props.icon ? (LucideIcons as Record<string, unknown>)[props.icon] : null) ?? Library)
+function pickIcon(value: string) {
+  if (value) emit('update:icon', value)
+}
+
+function handlePickerOpen(open: boolean) {
+  emit('update:pickerOpen', open)
+}
+
+function updateCoverAspectRatio(event: Event) {
+  emit('update:coverAspectRatio', (event.target as HTMLInputElement).value as CoverAspectRatio)
+}
 </script>
 
 <template>
-  <div class="px-6 py-6 flex flex-col gap-7 h-full min-h-0">
-    <!-- Name row with inline icon preview -->
-    <div>
-      <label class="block text-[11px] font-semibold uppercase tracking-widest text-foreground/80 mb-3">Library name</label>
-      <div class="flex items-center gap-3">
-        <!-- Icon preview -->
-        <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/20">
-          <component :is="selectedIconComponent" :size="24" class="text-primary" />
-        </div>
-        <!-- Name input -->
-        <input
-          type="text"
-          :value="name"
-          placeholder="My Library"
-          maxlength="255"
-          class="flex-1 rounded-lg border border-border bg-background px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-ring"
-          @input="emit('update:name', ($event.target as HTMLInputElement).value)"
-        />
-      </div>
-    </div>
-
-    <!-- Cover aspect ratio -->
-    <div>
-      <div class="flex items-center justify-between mb-1">
-        <label class="text-[11px] font-semibold uppercase tracking-widest text-foreground/80">Cover style</label>
-        <div class="flex rounded-md border border-border bg-muted/40 p-0.5 gap-0.5">
-          <button
-            v-for="option in ASPECT_RATIO_OPTIONS"
-            :key="option.value"
-            class="px-3 py-1 rounded text-xs font-medium transition-colors"
-            :class="
-              coverAspectRatio === option.value ? 'bg-primary text-primary-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
-            "
-            @click="emit('update:coverAspectRatio', option.value)"
-          >
-            {{ option.label }}
-          </button>
-        </div>
-      </div>
-      <p class="text-xs text-muted-foreground">Portrait for ebook or mixed libraries. Square for audiobook-only libraries.</p>
-    </div>
-
-    <!-- Icon picker (fills remaining height) -->
-    <div class="flex-1 flex flex-col min-h-0">
-      <div class="flex items-center justify-between mb-2">
-        <label class="text-[11px] font-semibold uppercase tracking-widest text-foreground/80 mb-3">Icon</label>
-        <div class="flex items-center gap-3">
-          <span v-if="icon" class="text-xs text-muted-foreground">
-            <span class="font-medium text-foreground">{{ icon }}</span>
-          </span>
-          <span class="text-xs text-muted-foreground">{{ filteredIcons.length.toLocaleString() }} icons</span>
-        </div>
-      </div>
-
-      <div class="flex flex-col rounded-lg border border-border bg-card overflow-hidden flex-1 min-h-0">
-        <!-- Search -->
-        <div class="flex items-center gap-2 px-3 py-2 border-b border-border shrink-0">
-          <Search :size="13" class="text-foreground/70 shrink-0" />
+  <div class="flex flex-col gap-3.5">
+    <LibraryCreatorCard :label="t('library.creator.details.identity')">
+      <div class="flex items-end gap-3.5">
+        <span
+          class="flex size-13 shrink-0 items-center justify-center rounded-2xl"
+          :class="icon ? 'bg-primary/12 text-primary' : 'border-[1.5px] border-dashed border-primary/45 text-primary'"
+          aria-hidden="true"
+        >
+          <AppIcon :icon="icon" :fallback="LibraryIcon" :size="24" />
+        </span>
+        <div class="min-w-0 flex-1">
+          <label for="library-name" class="mb-1.5 block text-xs font-medium text-muted-foreground">
+            {{ t('library.creator.details.libraryName') }}
+          </label>
           <input
-            v-model="search"
+            id="library-name"
             type="text"
-            placeholder="Search icons…"
-            class="flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
+            :value="name"
+            :placeholder="t('library.creator.details.namePlaceholder')"
+            maxlength="255"
+            class="h-10 w-full rounded-lg border border-input bg-background px-3 text-[15px] font-medium text-foreground placeholder:font-normal placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+            autocomplete="off"
+            @input="updateName"
           />
-          <button v-if="search" class="text-muted-foreground hover:text-foreground" @click="search = ''">
-            <X :size="12" />
+        </div>
+      </div>
+
+      <div class="mt-4">
+        <div class="mb-2 flex items-center gap-2">
+          <p id="library-icon-label" class="text-xs font-medium text-muted-foreground">{{ t('library.creator.details.icon.label') }}</p>
+          <div class="ms-auto">
+            <IconPicker
+              model-value=""
+              hide-text
+              :placeholder="t('library.creator.details.icon.more')"
+              @update:model-value="pickIcon"
+              @open-change="handlePickerOpen"
+            />
+          </div>
+        </div>
+        <div role="group" aria-labelledby="library-icon-label" class="grid grid-cols-[repeat(auto-fill,2.5rem)] justify-between gap-1.5">
+          <button
+            v-for="choice in iconChoices"
+            :key="choice"
+            type="button"
+            class="flex size-10 items-center justify-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            :class="
+              icon === choice
+                ? 'border-primary bg-primary/14 text-primary ring-1 ring-primary'
+                : 'border-border bg-background text-foreground hover:bg-muted'
+            "
+            :aria-pressed="icon === choice"
+            :aria-label="iconLabel(choice)"
+            :title="iconLabel(choice)"
+            @click="selectIcon(choice)"
+          >
+            <AppIcon :icon="choice" :fallback="LibraryIcon" :size="17" />
           </button>
         </div>
-
-        <!-- Grid -->
-        <RecycleScroller class="flex-1 overflow-y-auto px-2 py-1" :items="rows" :item-size="ROW_HEIGHT" key-field="id">
-          <template #default="{ item }">
-            <div class="flex gap-0.5">
-              <Tooltip v-for="iconName in item.icons" :key="iconName">
-                <TooltipTrigger as-child>
-                  <button
-                    class="flex items-center justify-center rounded-md transition-colors"
-                    style="width: calc(100% / 10); aspect-ratio: 1"
-                    :class="icon === iconName ? 'bg-primary text-primary-foreground' : 'text-foreground/70 hover:bg-muted hover:text-foreground'"
-                    @click="emit('update:icon', iconName)"
-                  >
-                    <component :is="getIconComponent(iconName)" :size="17" />
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent>{{ iconName }}</TooltipContent>
-              </Tooltip>
-            </div>
-          </template>
-        </RecycleScroller>
       </div>
-    </div>
+    </LibraryCreatorCard>
+
+    <LibraryCreatorCard :label="t('library.creator.details.gridShape.title')">
+      <fieldset aria-describedby="cover-style-description">
+        <legend class="sr-only">{{ t('library.creator.details.gridShape.title') }}</legend>
+        <div class="grid gap-2.5 @md:grid-cols-2">
+          <label
+            v-for="option in coverOptions"
+            :key="option.value"
+            class="flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-3 transition-colors focus-within:ring-2 focus-within:ring-ring"
+            :class="
+              coverAspectRatio === option.value ? 'border-primary bg-primary/8 ring-1 ring-primary' : 'border-border bg-background hover:bg-muted'
+            "
+          >
+            <input
+              type="radio"
+              name="cover-aspect-ratio"
+              :value="option.value"
+              :checked="coverAspectRatio === option.value"
+              class="sr-only"
+              @change="updateCoverAspectRatio"
+            />
+            <span class="flex h-8 shrink-0 items-end gap-1" aria-hidden="true">
+              <span
+                v-for="tile in option.tiles"
+                :key="tile"
+                class="rounded-[3px] shadow-xs"
+                :class="option.value === '2/3' ? 'h-8 w-5' : 'size-7'"
+                :style="{ backgroundColor: tile }"
+              />
+            </span>
+            <span class="min-w-0">
+              <span class="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+                {{ option.title }}
+                <Check v-if="coverAspectRatio === option.value" :size="14" class="text-primary" aria-hidden="true" />
+              </span>
+              <span class="block text-xs text-muted-foreground">{{ option.hint }}</span>
+            </span>
+          </label>
+        </div>
+        <p id="cover-style-description" class="mt-2.5 text-xs text-muted-foreground">{{ t('library.creator.details.gridShape.hint') }}</p>
+      </fieldset>
+    </LibraryCreatorCard>
   </div>
 </template>
-
-<style>
-@import 'vue-virtual-scroller/dist/vue-virtual-scroller.css';
-</style>

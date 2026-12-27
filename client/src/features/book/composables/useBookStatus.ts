@@ -1,22 +1,6 @@
 import { api } from '@/lib/api'
-import { Book, BookCheck, BookMarked, BookOpen, BookX, Pause, RotateCcw, ScanLine } from 'lucide-vue-next'
+import { Book, BookCheck, BookMarked, BookOpen, BookX, Pause, RotateCcw, ScanLine } from '@lucide/vue'
 import type { ReadStatus, UserBookStatus } from '@bookorbit/types'
-
-export type StatusOption = {
-  value: ReadStatus
-  label: string
-}
-
-export const STATUS_OPTIONS: StatusOption[] = [
-  { value: 'unread', label: 'Unread' },
-  { value: 'want_to_read', label: 'Want to read' },
-  { value: 'reading', label: 'Reading' },
-  { value: 'on_hold', label: 'On hold' },
-  { value: 'rereading', label: 'Re-reading' },
-  { value: 'read', label: 'Read' },
-  { value: 'skimmed', label: 'Skimmed' },
-  { value: 'abandoned', label: 'Abandoned' },
-]
 
 export const STATUS_ICONS: Record<ReadStatus, unknown> = {
   unread: Book,
@@ -46,6 +30,18 @@ export type ReadStatusPatch = {
   finishedAt?: string | null
 }
 
+export type BulkReadingStatePatch = ReadStatusPatch & { status: ReadStatus }
+
+export class ReadStatusUpdateError extends Error {
+  constructor(
+    message: string,
+    readonly errorCode: string | null,
+  ) {
+    super(message)
+    this.name = 'ReadStatusUpdateError'
+  }
+}
+
 export function useBookStatus() {
   async function updateStatus(bookId: number, patch: ReadStatusPatch): Promise<UserBookStatus> {
     const res = await api(`/api/v1/books/${bookId}/status`, {
@@ -53,7 +49,16 @@ export function useBookStatus() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    if (!res.ok) {
+      let errorCode: string | null = null
+      try {
+        const body = (await res.json()) as { errorCode?: unknown }
+        if (typeof body.errorCode === 'string') errorCode = body.errorCode
+      } catch {
+        errorCode = null
+      }
+      throw new ReadStatusUpdateError(`HTTP ${res.status}`, errorCode)
+    }
     return (await res.json()) as UserBookStatus
   }
 
@@ -61,5 +66,5 @@ export function useBookStatus() {
     return updateStatus(bookId, { status })
   }
 
-  return { setStatus, updateStatus, STATUS_OPTIONS }
+  return { setStatus, updateStatus }
 }

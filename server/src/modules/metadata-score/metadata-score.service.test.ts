@@ -37,6 +37,8 @@ function makeWeights(): MetadataScoreWeights {
     hardcoverId: 1,
     openLibraryId: 1,
     itunesId: 1,
+    koboId: 1,
+    aladinId: 1,
   };
 }
 
@@ -54,8 +56,9 @@ function makeService() {
     setMetadataScoreWeights: vi.fn(),
   };
 
-  const service = new MetadataScoreService(repo as never, scorer as never, appSettings as never);
-  return { service, repo, scorer, appSettings };
+  const bookChanges = { notify: vi.fn() };
+  const service = new MetadataScoreService(repo as never, scorer as never, appSettings as never, bookChanges as never);
+  return { service, repo, scorer, appSettings, bookChanges };
 }
 
 async function waitForNonRunningStatus(service: MetadataScoreService): Promise<void> {
@@ -102,6 +105,7 @@ describe('MetadataScoreService', () => {
       hardcoverId: null,
       openLibraryId: null,
       itunesId: null,
+      koboId: null,
       authorCount: 1,
       genreCount: 0,
       tagCount: 0,
@@ -126,6 +130,101 @@ describe('MetadataScoreService', () => {
 
     expect(scorer.compute).not.toHaveBeenCalled();
     expect(repo.updateMetadataScore).not.toHaveBeenCalled();
+  });
+
+  it('announces a book only once its new score is saved', async () => {
+    const { service, repo, scorer, appSettings, bookChanges } = makeService();
+    repo.loadScoreData.mockResolvedValue({ title: 'Dune' });
+    appSettings.getMetadataScoreWeights.mockResolvedValue(makeWeights());
+    scorer.compute.mockReturnValue(87);
+    repo.updateMetadataScore.mockImplementation(() => {
+      expect(bookChanges.notify).not.toHaveBeenCalled();
+      return Promise.resolve();
+    });
+
+    await service.calculateAndSave(12);
+
+    expect(bookChanges.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [12] });
+  });
+
+  it('announces many books as one change', async () => {
+    const { service, repo, scorer, appSettings, bookChanges } = makeService();
+    repo.loadScoreData.mockResolvedValue({ title: 'Dune' });
+    appSettings.getMetadataScoreWeights.mockResolvedValue(makeWeights());
+    scorer.compute.mockReturnValue(87);
+
+    await service.calculateAndSaveMany([1, 2, 2, 3]);
+
+    expect(bookChanges.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [1, 2, 3] });
+  });
+
+  it('still announces the metadata write when scoring it fails', async () => {
+    const { service, repo, appSettings, bookChanges } = makeService();
+    appSettings.getMetadataScoreWeights.mockResolvedValue(makeWeights());
+    repo.loadScoreData.mockRejectedValue(new Error('db down'));
+
+    await expect(service.calculateAndSave(12)).rejects.toThrow('db down');
+    await expect(service.calculateAndSaveMany([13, 14])).rejects.toThrow('db down');
+
+    expect(bookChanges.notify.mock.calls).toEqual([[{ bookIds: [12] }], [{ bookIds: [13, 14] }]]);
+  });
+
+  it('announces a full recalculation once, to everyone', async () => {
+    const { service, repo, scorer, appSettings, bookChanges } = makeService();
+    appSettings.getMetadataScoreWeights.mockResolvedValue(makeWeights());
+    scorer.compute.mockReturnValue(50);
+    repo.loadScoreDataPage
+      .mockResolvedValueOnce({
+        rows: [
+          { bookId: 1, data: {} },
+          { bookId: 2, data: {} },
+        ],
+        nextCursor: 2,
+      })
+      .mockResolvedValueOnce({ rows: [], nextCursor: null });
+
+    service.requestRecalculation(MetadataRecalculationTrigger.MANUAL);
+    await waitForNonRunningStatus(service);
+
+    expect(bookChanges.notify).toHaveBeenCalledExactlyOnceWith({ everyone: true });
+  });
+
+  it('serializes concurrent score calculations for the same book', async () => {
+    const { service, repo, scorer, appSettings } = makeService();
+    const firstLoad = deferred<Record<string, unknown>>();
+    const firstData = { title: 'Before' };
+    const secondData = { title: 'After' };
+    repo.loadScoreData.mockReturnValueOnce(firstLoad.promise).mockResolvedValueOnce(secondData);
+    appSettings.getMetadataScoreWeights.mockResolvedValue(makeWeights());
+    scorer.compute.mockReturnValueOnce(20).mockReturnValueOnce(90);
+
+    const firstCalculation = service.calculateAndSave(12);
+    const secondCalculation = service.calculateAndSave(12);
+    for (let attempt = 0; attempt < 5 && repo.loadScoreData.mock.calls.length === 0; attempt++) {
+      await Promise.resolve();
+    }
+
+    expect(repo.loadScoreData).toHaveBeenCalledTimes(1);
+    firstLoad.resolve(firstData);
+    await Promise.all([firstCalculation, secondCalculation]);
+
+    expect(repo.loadScoreData).toHaveBeenCalledTimes(2);
+    expect(repo.updateMetadataScore).toHaveBeenNthCalledWith(1, 12, 20);
+    expect(repo.updateMetadataScore).toHaveBeenNthCalledWith(2, 12, 90);
+  });
+
+  it('recalculates unique books in bulk with one weights lookup', async () => {
+    const { service, repo, scorer, appSettings } = makeService();
+    repo.loadScoreData.mockResolvedValue({ title: 'Book' });
+    appSettings.getMetadataScoreWeights.mockResolvedValue(makeWeights());
+    scorer.compute.mockReturnValue(75);
+
+    await service.calculateAndSaveMany([3, 5, 3, 0]);
+
+    expect(appSettings.getMetadataScoreWeights).toHaveBeenCalledTimes(1);
+    expect(repo.loadScoreData).toHaveBeenCalledTimes(2);
+    expect(repo.updateMetadataScore).toHaveBeenCalledWith(3, 75);
+    expect(repo.updateMetadataScore).toHaveBeenCalledWith(5, 75);
   });
 
   it('starts manual recalculation and reports completed status with success/failure counters', async () => {
@@ -157,6 +256,7 @@ describe('MetadataScoreService', () => {
             hardcoverId: null,
             openLibraryId: null,
             itunesId: null,
+            koboId: null,
             authorCount: 1,
             genreCount: 0,
             tagCount: 0,
@@ -184,6 +284,7 @@ describe('MetadataScoreService', () => {
             hardcoverId: null,
             openLibraryId: null,
             itunesId: null,
+            koboId: null,
             authorCount: 1,
             genreCount: 0,
             tagCount: 0,
@@ -216,6 +317,7 @@ describe('MetadataScoreService', () => {
             hardcoverId: null,
             openLibraryId: null,
             itunesId: null,
+            koboId: null,
             authorCount: 1,
             genreCount: 0,
             tagCount: 0,

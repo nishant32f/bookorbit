@@ -1,6 +1,6 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Patch, Post, Put, Query } from '@nestjs/common';
 
-import { Permission, AuditAction, AuditResource } from '@bookorbit/types';
+import { Permission, AuditAction, AuditResource, type InvitationLifetimeSetting } from '@bookorbit/types';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
@@ -9,10 +9,16 @@ import { OidcProviderService } from './oidc-provider.service';
 import { UpdateAppSettingDto } from './dto/update-app-setting.dto';
 import { UpdateFilePatternDto } from './dto/update-file-pattern.dto';
 import { UpdateBooleanSettingDto } from './dto/update-boolean-setting.dto';
+import { UpdateApiKeySettingsDto } from './dto/update-api-key-settings.dto';
+import { UpdateDefaultLibraryAccessDto } from './dto/update-default-library-access.dto';
 import { CreateOidcProviderDto } from './dto/create-oidc-provider.dto';
 import { UpdateOidcProviderDto } from './dto/update-oidc-provider.dto';
 import { CreateGroupMappingDto } from './dto/create-group-mapping.dto';
 import { UpdateGroupMappingDto } from './dto/update-group-mapping.dto';
+
+import { InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
+import { UpdateInvitationLifetimeDto } from './dto/update-invitation-lifetime.dto';
+import { UpdateStartingPermissionsDto } from './dto/update-starting-permissions.dto';
 
 @Controller('app-settings')
 @RequirePermission(Permission.ManageAppSettings)
@@ -96,6 +102,69 @@ export class AppSettingsController {
   async setCrossPlatformPathSanitization(@Body() dto: UpdateBooleanSettingDto) {
     await this.appSettingsService.setCrossPlatformPathSanitizationEnabled(dto.enabled);
     return { enabled: dto.enabled };
+  }
+
+  @Get('api-keys')
+  getApiKeySettings() {
+    return this.appSettingsService.getApiKeySettings();
+  }
+
+  @Put('api-keys')
+  @HttpCode(HttpStatus.OK)
+  @Auditable({ action: AuditAction.AppSettingsUpdate, resource: AuditResource.AppSettings, description: 'Updated API key settings' })
+  updateApiKeySettings(@Body() dto: UpdateApiKeySettingsDto) {
+    return this.appSettingsService.updateApiKeySettings({ enabled: dto.enabled, maxLifetimeDays: dto.maxLifetimeDays });
+  }
+
+  @Get('invitation-lifetime')
+  @RequirePermission(Permission.ManageUsers)
+  async getInvitationLifetime(): Promise<InvitationLifetimeSetting> {
+    return { minutes: await this.appSettingsService.getInvitationLifetimeMinutes() };
+  }
+
+  @Put('invitation-lifetime')
+  @InteractiveOnly()
+  @RequirePermission(Permission.ManageUsers)
+  @Auditable({ action: AuditAction.AppSettingsUpdate, resource: AuditResource.AppSettings, description: 'Updated invitation link lifetime' })
+  async setInvitationLifetime(@Body() dto: UpdateInvitationLifetimeDto): Promise<InvitationLifetimeSetting> {
+    await this.appSettingsService.setInvitationLifetimeMinutes(dto.minutes);
+    return { minutes: dto.minutes };
+  }
+
+  @Get('starting-permissions')
+  @RequirePermission(Permission.ManageUsers)
+  getStartingPermissions() {
+    return this.appSettingsService.getStartingPermissions();
+  }
+
+  @Put('starting-permissions')
+  @InteractiveOnly()
+  @RequirePermission(Permission.ManageUsers)
+  @Auditable({
+    action: AuditAction.AppSettingsUpdate,
+    resource: AuditResource.AppSettings,
+    description: 'Updated starting permissions for admin-created accounts',
+  })
+  setStartingPermissions(@Body() dto: UpdateStartingPermissionsDto) {
+    return this.appSettingsService.setStartingPermissions(dto.permissionNames);
+  }
+
+  @Get('default-library-access')
+  @RequirePermission(Permission.ManageUsers)
+  getDefaultLibraryAccess() {
+    return this.appSettingsService.getDefaultLibraryAccess();
+  }
+
+  @Put('default-library-access')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(Permission.ManageUsers)
+  @Auditable({
+    action: AuditAction.AppSettingsUpdate,
+    resource: AuditResource.AppSettings,
+    description: 'Updated default library access',
+  })
+  setDefaultLibraryAccess(@Body() dto: UpdateDefaultLibraryAccessDto) {
+    return this.appSettingsService.setDefaultLibraryAccess({ libraryIds: dto.libraryIds });
   }
 
   // --- OIDC Provider CRUD ---

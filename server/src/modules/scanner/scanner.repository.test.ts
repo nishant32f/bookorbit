@@ -1,3 +1,4 @@
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { ScannerRepository } from './scanner.repository';
 
 type QueryKind = 'select' | 'insert' | 'update' | 'delete';
@@ -45,15 +46,20 @@ function makeDb() {
     return state.proxy;
   };
 
+  const db: any = {};
+  Object.assign(db, {
+    execute: vi.fn().mockResolvedValue(undefined),
+    select: vi.fn(() => next('select')),
+    insert: vi.fn(() => next('insert')),
+    update: vi.fn(() => next('update')),
+    delete: vi.fn(() => next('delete')),
+    transaction: vi.fn((callback: (tx: unknown) => unknown) => callback(db)),
+  });
+
   return {
     queues,
     chains,
-    db: {
-      select: vi.fn(() => next('select')),
-      insert: vi.fn(() => next('insert')),
-      update: vi.fn(() => next('update')),
-      delete: vi.fn(() => next('delete')),
-    },
+    db,
   };
 }
 
@@ -63,6 +69,34 @@ function makeRepo() {
 }
 
 describe('ScannerRepository', () => {
+  it('keeps hash history and existing progress associations in the file update transaction', async () => {
+    const { repo, queues, chains, db } = makeRepo();
+    queues.select.push([{ fileHash: 'previous-hash' }]);
+    queues.update.push([]);
+    queues.update.push([]);
+    queues.update.push([{ id: 300, bookId: 42, fileHash: 'current-hash' }]);
+
+    await expect(repo.updateBookFile(300, { fileHash: 'current-hash' })).resolves.toEqual({
+      id: 300,
+      bookId: 42,
+      fileHash: 'current-hash',
+    });
+
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(chains.select[0].mocks.for).toHaveBeenCalledWith('update');
+    expect(db.execute).toHaveBeenCalledTimes(1);
+    const historyQuery = new PgDialect().sqlToQuery(db.execute.mock.calls[0][0]);
+    expect(historyQuery.params).toEqual(expect.arrayContaining(['previous-hash', 'rescan', 300]));
+    expect(chains.update[0].mocks.set).toHaveBeenCalledWith(expect.objectContaining({ cfi: null, koreaderProgress: null }));
+    const clearedFields = chains.update[0].mocks.set.mock.calls[0][0];
+    expect(clearedFields).not.toHaveProperty('bookId');
+    expect(clearedFields).not.toHaveProperty('bookFileId');
+    expect(clearedFields).not.toHaveProperty('percentage');
+    expect(chains.update[2].mocks.set).toHaveBeenCalledWith(expect.objectContaining({ fileHash: 'current-hash' }));
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.delete).not.toHaveBeenCalled();
+  });
+
   it('handles scan job lifecycle writes', async () => {
     const { repo, queues, db, chains } = makeRepo();
     queues.insert.push([{ id: 501, libraryId: 3, triggeredBy: 'manual' }]);
@@ -137,6 +171,8 @@ describe('ScannerRepository', () => {
     await repo.markBooksAsMissing([11, 12]);
 
     expect(created).toEqual({ id: 11, libraryId: 9, folderPath: '/books/Book', status: 'present' });
+    // The book and its metadata row commit together.
+    expect(db.transaction).toHaveBeenCalledTimes(1);
     expect(db.insert).toHaveBeenCalledTimes(2);
     expect(chains.insert[0].mocks.onConflictDoUpdate).toHaveBeenCalledTimes(1);
     expect(chains.insert[1].mocks.onConflictDoNothing).toHaveBeenCalledTimes(1);
@@ -154,12 +190,14 @@ describe('ScannerRepository', () => {
 
   it('queries book/file lookups with optional scope variants', async () => {
     const { repo, queues } = makeRepo();
-    queues.select.push([{ id: 1, status: 'present', folderPath: '/books/A' }]);
+    queues.select.push([{ id: 1, status: 'present', folderPath: '/books/A', primaryFileId: 90 }]);
     queues.select.push([{ bookId: 1, absolutePath: '/books/A/book.epub', format: 'epub' }]);
     queues.select.push([{ id: 7, absolutePath: '/books/A/book.epub' }]);
-    queues.select.push([{ id: 90, bookId: 1, absolutePath: '/books/A/book.epub', ino: 999, sizeBytes: 10, mtime: new Date(), fileHash: 'x' }]);
-    queues.select.push([{ id: 15, bookId: 1, libraryId: 4, primaryFileId: 90 }]);
-    queues.select.push([{ id: 16, bookId: 2, libraryId: 5, primaryFileId: 91 }]);
+    queues.select.push([
+      { id: 90, bookId: 1, absolutePath: '/books/A/book.epub', relPath: 'A/book.epub', ino: 999n, sizeBytes: 10, mtime: new Date(), fileHash: 'x' },
+    ]);
+    queues.select.push([{ id: 15, bookId: 1, libraryId: 4, primaryFileId: 90, libraryFolderPath: '/books' }]);
+    queues.select.push([{ id: 16, bookId: 2, libraryId: 5, primaryFileId: 91, libraryFolderPath: '/books' }]);
     queues.select.push([{ id: 3, folderPath: '/books/A' }]);
     queues.select.push([{ id: 4, folderPath: '/books/B' }]);
     queues.select.push([{ id: 8, folderPath: '/books/A', status: 'missing' }]);
@@ -167,20 +205,70 @@ describe('ScannerRepository', () => {
     queues.select.push([{ id: 11, folderPath: '/books/A', status: 'missing' }]);
     queues.select.push([{ id: 12, folderPath: '/books/B', status: 'missing' }]);
 
-    await expect(repo.findBooksByLibraryFolder(4)).resolves.toEqual([{ id: 1, status: 'present', folderPath: '/books/A' }]);
+    await expect(repo.findBooksByLibraryFolder(4)).resolves.toEqual([{ id: 1, status: 'present', folderPath: '/books/A', primaryFileId: 90 }]);
     await expect(repo.findPrimaryBookFilesByLibrary(4)).resolves.toEqual([{ bookId: 1, absolutePath: '/books/A/book.epub', format: 'epub' }]);
     await expect(repo.findPrimaryBookFilesByBookId(1)).resolves.toEqual([{ id: 7, absolutePath: '/books/A/book.epub' }]);
     await expect(repo.findBookFilesByLibraryFolder(4)).resolves.toEqual([
-      { id: 90, bookId: 1, absolutePath: '/books/A/book.epub', ino: 999, sizeBytes: 10, mtime: expect.any(Date), fileHash: 'x' },
+      {
+        id: 90,
+        bookId: 1,
+        absolutePath: '/books/A/book.epub',
+        relPath: 'A/book.epub',
+        ino: 999n,
+        sizeBytes: 10,
+        mtime: expect.any(Date),
+        fileHash: 'x',
+      },
     ]);
-    await expect(repo.findBookFileByAbsolutePath('/books/A/book.epub')).resolves.toEqual({ id: 15, bookId: 1, libraryId: 4, primaryFileId: 90 });
-    await expect(repo.findBookFileByAbsolutePath('/books/B/book.epub', 5)).resolves.toEqual({ id: 16, bookId: 2, libraryId: 5, primaryFileId: 91 });
+    await expect(repo.findBookFileByAbsolutePath('/books/A/book.epub')).resolves.toEqual({
+      id: 15,
+      bookId: 1,
+      libraryId: 4,
+      primaryFileId: 90,
+      libraryFolderPath: '/books',
+    });
+    await expect(repo.findBookFileByAbsolutePath('/books/B/book.epub', 5)).resolves.toEqual({
+      id: 16,
+      bookId: 2,
+      libraryId: 5,
+      primaryFileId: 91,
+      libraryFolderPath: '/books',
+    });
     await expect(repo.findBooksByFolderPath('/books/A')).resolves.toEqual([{ id: 3, folderPath: '/books/A' }]);
     await expect(repo.findBooksByFolderPath('/books/B', 5)).resolves.toEqual([{ id: 4, folderPath: '/books/B' }]);
     await expect(repo.findMissingBookByFolderPath('/books/A')).resolves.toEqual({ id: 8, folderPath: '/books/A', status: 'missing' });
     await expect(repo.findMissingBookByFolderPath('/books/B', 5)).resolves.toBeNull();
     await expect(repo.findMissingBooksByFolderPath('/books/A')).resolves.toEqual([{ id: 11, folderPath: '/books/A', status: 'missing' }]);
     await expect(repo.findMissingBooksByFolderPath('/books/B', 5)).resolves.toEqual([{ id: 12, folderPath: '/books/B', status: 'missing' }]);
+  });
+
+  it('includes the owning library cover ratio in scanner book-card data', async () => {
+    const { repo, queues, db, chains } = makeRepo();
+    queues.select.push([
+      {
+        id: 1,
+        status: 'present',
+        coverAspectRatio: '1/1',
+        primaryFileId: 10,
+        folderPath: '/books/Audio',
+        addedAt: new Date('2026-01-01T00:00:00.000Z'),
+        title: 'Audio',
+      },
+    ]);
+    queues.select.push([]);
+    queues.select.push([{ bookId: 1, id: 10, format: 'm4b', role: 'primary', sizeBytes: 123 }]);
+    queues.select.push([]);
+
+    const result = await repo.findBookCardData([1]);
+
+    expect(result.rows).toEqual([
+      expect.objectContaining({
+        id: 1,
+        coverAspectRatio: '1/1',
+      }),
+    ]);
+    expect(db.select.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ libraryId: expect.anything(), coverAspectRatio: expect.anything() }));
+    expect(chains.select[0]?.mocks.innerJoin).toHaveBeenCalledTimes(1);
   });
 
   it('creates and updates book files and supports hash lookup', async () => {
@@ -206,6 +294,15 @@ describe('ScannerRepository', () => {
     expect(db.insert).toHaveBeenCalledTimes(1);
   });
 
+  it('discards a stale repair before writing file state or invalidating reading progress', async () => {
+    const { repo, queues, db } = makeRepo();
+    const expected = { bookId: 1, libraryFolderId: 2, absolutePath: '/books/sample.epub', fileHash: 'old', updatedAt: new Date(1000) };
+    queues.select.push([{ ...expected, path: expected.absolutePath, updatedAt: new Date(2000), fileHash: 'newer' }]);
+    await expect(repo.updateBookFile(3, { fileHash: 'observed' }, expected)).resolves.toBeUndefined();
+    expect(db.update).not.toHaveBeenCalled();
+    expect(db.insert).not.toHaveBeenCalled();
+  });
+
   it('handles missing/present transitions and moving books across libraries', async () => {
     const { repo, queues, db } = makeRepo();
     queues.select.push([
@@ -213,8 +310,9 @@ describe('ScannerRepository', () => {
       { id: 2, status: 'missing' },
     ]);
     queues.update.push([]);
+    queues.select.push([{ id: 99, libraryId: 5, libraryFolderId: 6, folderPath: '/source/Book', status: 'missing' }]);
     queues.update.push([{ id: 99, libraryId: 7, libraryFolderId: 8, folderPath: '/dest/Book', status: 'present' }]);
-    queues.update.push([]);
+    queues.select.push([]);
 
     await expect(repo.findMissingBooksForLibraries([7, 8])).resolves.toEqual([
       { id: 1, status: 'missing' },
@@ -227,18 +325,20 @@ describe('ScannerRepository', () => {
       libraryFolderId: 8,
       folderPath: '/dest/Book',
       status: 'present',
+      previousLibraryId: 5,
+      libraryChanged: true,
     });
     await expect(repo.moveBookToLibrary(100, 7, 8, '/dest/Missing')).resolves.toBeNull();
 
-    expect(db.update).toHaveBeenCalledTimes(3);
+    expect(db.update).toHaveBeenCalledTimes(2);
   });
 
   it('supports context lookups by inode/hash and file deletion', async () => {
     const { repo, queues, db } = makeRepo();
     queues.select.push([{ id: 1, bookId: 1 }]);
     queues.select.push([{ id: 2, bookId: 2 }]);
-    queues.select.push([{ id: 10, file: { id: 10, ino: 123 } }]);
-    queues.select.push([{ id: 11, file: { id: 11, ino: 124 } }]);
+    queues.select.push([{ id: 10, file: { id: 10, ino: 123n } }]);
+    queues.select.push([{ id: 11, file: { id: 11, ino: 124n } }]);
     queues.select.push([{ id: 12, file: { id: 12, fileHash: 'x' } }]);
     queues.select.push([{ id: 13, file: { id: 13, fileHash: 'y' } }]);
     queues.select.push([{ id: 14, file: { id: 14, fileHash: 'z' } }]);
@@ -248,8 +348,8 @@ describe('ScannerRepository', () => {
 
     await expect(repo.findBookFilesByBookId(1)).resolves.toEqual([{ id: 1, bookId: 1 }]);
     await expect(repo.findBookFilesByBookIds([1, 2])).resolves.toEqual([{ id: 2, bookId: 2 }]);
-    await expect(repo.findBookFileWithContextByIno(123)).resolves.toEqual({ id: 10, file: { id: 10, ino: 123 } });
-    await expect(repo.findBookFileWithContextByIno(124, 4)).resolves.toEqual({ id: 11, file: { id: 11, ino: 124 } });
+    await expect(repo.findBookFileWithContextByIno(123)).resolves.toEqual({ id: 10, file: { id: 10, ino: 123n } });
+    await expect(repo.findBookFileWithContextByIno(124, 4)).resolves.toEqual({ id: 11, file: { id: 11, ino: 124n } });
     await expect(repo.findMissingBookFileWithContextByIno(125)).resolves.toEqual({ id: 12, file: { id: 12, fileHash: 'x' } });
     await expect(repo.findBookFileWithContextByHash('abc')).resolves.toEqual({ id: 13, file: { id: 13, fileHash: 'y' } });
     await expect(repo.findMissingBookFileWithContextByHash('def')).resolves.toEqual({ id: 14, file: { id: 14, fileHash: 'z' } });
@@ -262,7 +362,9 @@ describe('ScannerRepository', () => {
     await repo.deleteBookFile(21);
     await repo.updateBookFolderPath(4, '/books/D');
 
-    expect(db.delete).toHaveBeenCalledTimes(1);
+    // Keeping the file's reading sessions and deleting it commit in one transaction.
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(db.execute).toHaveBeenCalledTimes(2);
     expect(db.update).toHaveBeenCalledTimes(1);
   });
 
@@ -270,9 +372,11 @@ describe('ScannerRepository', () => {
     const { repo, queues } = makeRepo();
     queues.select.push([{ id: 44, folderPath: '/books/Found' }]);
     queues.select.push([]);
+    queues.select.push([{ id: 44, libraryId: 1, status: 'missing' }]);
 
     await expect(repo.findBookById(44)).resolves.toEqual({ id: 44, folderPath: '/books/Found' });
     await expect(repo.findBookById(45)).resolves.toBeNull();
+    await expect(repo.findBooksByIds([44, 45])).resolves.toEqual([{ id: 44, libraryId: 1, status: 'missing' }]);
   });
 
   it('returns empty card data for empty input and aggregates card data for requested books', async () => {
@@ -292,48 +396,183 @@ describe('ScannerRepository', () => {
     });
   });
 
-  it('handles directory scan state lookups and upserts', async () => {
-    const { repo, queues, db } = makeRepo();
+  it('loads a versioned directory scan-state snapshot', async () => {
+    const { repo, queues } = makeRepo();
     queues.select.push([
-      { dirPath: '/books/a', lastSeenMtimeMs: 100 },
-      { dirPath: '/books/b', lastSeenMtimeMs: 200 },
+      { version: 7, dirPath: '/books/a', lastSeenMtimeMs: 100 },
+      { version: 7, dirPath: '/books/b', lastSeenMtimeMs: 200 },
     ]);
+
+    const snapshot = await repo.findDirScanStateSnapshot(7);
+
+    expect(snapshot?.version).toBe(7);
+    expect(snapshot?.mtimes).toEqual(
+      new Map([
+        ['/books/a', 100],
+        ['/books/b', 200],
+      ]),
+    );
+  });
+
+  it('returns an empty snapshot for a folder without state and null for a missing folder', async () => {
+    const { repo, queues } = makeRepo();
+    queues.select.push([{ version: 3, dirPath: null, lastSeenMtimeMs: null }]);
+    queues.select.push([]);
+
+    await expect(repo.findDirScanStateSnapshot(7)).resolves.toEqual({ version: 3, mtimes: new Map() });
+    await expect(repo.findDirScanStateSnapshot(8)).resolves.toBeNull();
+  });
+
+  it('persists directory scan state atomically when the version still matches', async () => {
+    const { repo, queues, db } = makeRepo();
+    queues.select.push([{ version: 7 }]);
     queues.insert.push([]);
     queues.insert.push([]);
-
-    const map = await repo.findDirScanState(7);
-    expect(map.get('/books/a')).toBe(100);
-    expect(map.get('/books/b')).toBe(200);
-
-    await repo.upsertDirScanState(7, []);
-    expect(db.insert).toHaveBeenCalledTimes(0);
+    queues.select.push([
+      { id: 1, dirPath: '/books/0' },
+      { id: 2, dirPath: '/stale' },
+    ]);
 
     const entries = Array.from({ length: 501 }, (_, i) => ({ dirPath: `/books/${i}`, mtimeMs: i + 0.4 }));
-    await repo.upsertDirScanState(7, entries);
+    await expect(repo.persistDirScanState(7, 7, entries)).resolves.toBe(true);
+
+    expect(db.transaction).toHaveBeenCalledTimes(1);
     expect(db.insert).toHaveBeenCalledTimes(2);
+    expect(db.delete).toHaveBeenCalledTimes(1);
   });
 
-  it('deletes stale directory scan state across all branch paths', async () => {
+  it('skips directory scan-state persistence after the version changes', async () => {
     const { repo, queues, db } = makeRepo();
+    queues.select.push([{ version: 8 }]);
 
-    await repo.deleteStaleDirScanState(7, new Set());
-    expect(db.delete).toHaveBeenCalledTimes(1);
+    await expect(repo.persistDirScanState(7, 7, [{ dirPath: '/books', mtimeMs: 100 }])).resolves.toBe(false);
 
-    queues.select.push([
-      { id: 1, dirPath: '/keep' },
-      { id: 2, dirPath: '/drop' },
-    ]);
-    await repo.deleteStaleDirScanState(7, new Set(['/keep']));
-    expect(db.delete).toHaveBeenCalledTimes(2);
-
-    queues.select.push([{ id: 3, dirPath: '/keep-only' }]);
-    await repo.deleteStaleDirScanState(7, new Set(['/keep-only']));
-    expect(db.delete).toHaveBeenCalledTimes(2);
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.delete).not.toHaveBeenCalled();
   });
 
-  it('clears directory scan state for a library folder', async () => {
-    const { repo, db } = makeRepo();
-    await repo.clearDirScanState(21);
+  it('clears directory scan state under the folder lock and returns its version', async () => {
+    const { repo, queues, db } = makeRepo();
+    queues.update.push([{ version: 9 }]);
+
+    await expect(repo.clearDirScanState(21)).resolves.toBe(9);
+
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(db.update).toHaveBeenCalledTimes(1);
     expect(db.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not clear directory scan state when the library folder no longer exists', async () => {
+    const { repo, queues, db } = makeRepo();
+    queues.update.push([]);
+
+    await expect(repo.clearDirScanState(21)).resolves.toBeNull();
+
+    expect(db.delete).not.toHaveBeenCalled();
+  });
+
+  it('findRecentScanJobs reads the newest jobs for one library', async () => {
+    const { repo, queues, db } = makeRepo();
+    queues.select.push([{ id: 2 }, { id: 1 }]);
+
+    await expect(repo.findRecentScanJobs(4, 5)).resolves.toEqual([{ id: 2 }, { id: 1 }]);
+    expect(db.select).toHaveBeenCalledTimes(1);
+  });
+
+  it('findLatestScanJobs issues no query for an empty id list', async () => {
+    const { repo, db } = makeRepo();
+    db.selectDistinctOn = vi.fn();
+
+    await expect(repo.findLatestScanJobs([])).resolves.toEqual([]);
+    expect(db.selectDistinctOn).not.toHaveBeenCalled();
+  });
+
+  it('reads nothing for the Jobs area when the viewer can access no library, or for Needs you', async () => {
+    const { repo, db } = makeRepo();
+    const query = { cutoffAt: new Date(), after: null, typeIndex: 7, limit: 50 };
+
+    await expect(repo.pageForJobs({ ...query, view: 'history', libraryIds: [] })).resolves.toEqual([]);
+    await expect(repo.pageForJobs({ ...query, view: 'needs-you', libraryIds: null })).resolves.toEqual([]);
+    await expect(repo.countForJobs([], new Date())).resolves.toEqual({ running: 0, failed: 0 });
+    await expect(repo.findLibraryNames([])).resolves.toEqual(new Map());
+    await expect(repo.findScanJobsByIds([])).resolves.toEqual([]);
+    expect(db.select).not.toHaveBeenCalled();
+  });
+
+  it('reports how many scan jobs the sweep deleted', async () => {
+    const { repo, db } = makeRepo();
+    db.execute.mockResolvedValueOnce({ rowCount: 7 }).mockResolvedValueOnce({ rowCount: null });
+
+    await expect(repo.deleteFinishedScanJobsBefore(new Date('2026-08-17T00:00:00.000Z'), 1000)).resolves.toBe(7);
+    await expect(repo.deleteFinishedScanJobsBefore(new Date('2026-08-17T00:00:00.000Z'), 1000)).resolves.toBe(0);
+  });
+
+  describe('realignAudioTrackOrder', () => {
+    it('renumbers the tracks inside a transaction that holds the book row', async () => {
+      const { repo, queues, db, chains } = makeRepo();
+      queues.select.push([{ id: 4 }]);
+      queues.select.push([
+        { id: 41, absolutePath: '/books/Book/Part 2.mp3', format: 'mp3', sortOrder: 0 },
+        { id: 42, absolutePath: '/books/Book/Part 1.mp3', format: 'mp3', sortOrder: 1 },
+      ]);
+
+      await expect(repo.realignAudioTrackOrder(4)).resolves.toBe(2);
+
+      expect(db.transaction).toHaveBeenCalledTimes(1);
+      expect(chains.select[0]!.mocks.for).toHaveBeenCalledWith('update');
+      expect(chains.update).toHaveLength(1);
+      expect(chains.update[0]!.mocks.set).toHaveBeenCalledWith({ sortOrder: expect.anything() });
+    });
+
+    it('does not write when the tracks already play in path order', async () => {
+      const { repo, queues, chains } = makeRepo();
+      queues.select.push([{ id: 4 }]);
+      queues.select.push([
+        { id: 41, absolutePath: '/books/Book/Part 1.mp3', format: 'mp3', sortOrder: 0 },
+        { id: 42, absolutePath: '/books/Book/Part 2.mp3', format: 'mp3', sortOrder: 1 },
+      ]);
+
+      await expect(repo.realignAudioTrackOrder(4)).resolves.toBe(0);
+
+      expect(chains.update).toHaveLength(0);
+    });
+  });
+
+  describe('remapAudioPositions', () => {
+    it('moves audio bookmarks and progress percentages in one transaction, skipping finished books and unplaceable rows', async () => {
+      const { repo, queues, db, chains } = makeRepo();
+      queues.select.push([
+        { id: 1, positionSeconds: 350 },
+        { id: 2, positionSeconds: 50 },
+        { id: 3, positionSeconds: 9999 },
+      ]);
+      queues.select.push([
+        { userId: 7, currentFileId: 21, positionSeconds: 20, percentage: 12 },
+        { userId: 8, currentFileId: 21, positionSeconds: 20, percentage: 100 },
+        { userId: 9, currentFileId: 99, positionSeconds: 20, percentage: 30 },
+      ]);
+      const remap = vi.fn((seconds: number) => (seconds === 350 ? 150 : seconds === 9999 ? null : seconds));
+      const percentageAt = vi.fn((fileId: number) => (fileId === 21 ? 42 : null));
+
+      await expect(repo.remapAudioPositions(4, remap, percentageAt)).resolves.toEqual({ bookmarks: 1, progress: 1 });
+
+      expect(db.transaction).toHaveBeenCalledTimes(1);
+      expect(chains.select[0]!.mocks.for).toHaveBeenCalledWith('update');
+      expect(chains.select[1]!.mocks.for).toHaveBeenCalledWith('update');
+      expect(db.update).toHaveBeenCalledTimes(2);
+      expect(chains.update[0]!.mocks.set).toHaveBeenCalledWith({ positionSeconds: 150 });
+      expect(chains.update[1]!.mocks.set).toHaveBeenCalledWith({ percentage: 42 });
+      expect(percentageAt.mock.calls).toEqual([
+        [21, 20],
+        [99, 20],
+      ]);
+    });
+  });
+
+  it("reads the formats of a book's files", async () => {
+    const { repo, queues } = makeRepo();
+    queues.select.push([{ id: 3, format: 'mp3' }]);
+
+    await expect(repo.findBookFileFormats(4)).resolves.toEqual([{ id: 3, format: 'mp3' }]);
   });
 });

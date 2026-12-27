@@ -1,4 +1,14 @@
 import { XMLParser } from 'fast-xml-parser';
+import { parseSeriesIndex } from '@bookorbit/types';
+import {
+  isAuthorCreator,
+  isNarratorCreator,
+  pickOpfIdentifier,
+  readCalibreSeriesIndex,
+  readCreatorRoles,
+  readOpfIdentifier,
+} from '../../../common/utils/opf-metadata.utils';
+import { parsePublishedDateKey, parsePublishedYear } from '../../../common/utils/published-date.utils';
 
 export interface ParsedOpf {
   title: string | null;
@@ -7,32 +17,65 @@ export interface ParsedOpf {
   isbn10: string | null;
   isbn13: string | null;
   publisher: string | null;
+  publishedDate: string | null;
   publishedYear: number | null;
   language: string | null;
   pageCount: number | null;
   rating: number | null;
   seriesName: string | null;
-  seriesIndex: number | null;
+  seriesIndex: string | null;
   authors: { name: string; sortName: string | null }[];
+  narrators: string[];
   genres: string[];
   tags: string[];
   googleBooksId: string | null;
   goodreadsId: string | null;
   amazonId: string | null;
   hardcoverId: string | null;
+  hardcoverEditionId: string | null;
   openLibraryId: string | null;
   ranobedbId: string | null;
+  koboId: string | null;
+  lubimyczytacId: string | null;
+  aladinId: string | null;
   itunesId: string | null;
+  customMetadata: Record<string, string>;
+  coverHref: string | null;
+  /** Raw `rendition:layout` value; `pre-paginated` marks a fixed-layout book such as a comic. */
+  renditionLayout: string | null;
+}
+
+/**
+ * Extensions a converter leaves behind when it names `dc:title` after the file it was handed
+ * rather than after the book. Common enough on redistributed EPUBs to be worth undoing: one seen
+ * in the wild carried `D:\wwwroot\cleverpdf-web\523660\Circe - Madeline Miller.epub`, which
+ * matches against no provider at all.
+ */
+const FILE_NAMED_TITLE = /^(?:.*[\\/])?([^\\/]+)\.(?:epub|kepub|mobi|azw3?|azw|fb2|pdf|djvu|lit|rtf|txt|cbz|cbr|cb7|cbt)$/i;
+
+/**
+ * A title that is really a path or a filename, reduced to the part that could be a title.
+ *
+ * The extension is what proves it. A real title may contain a slash or a colon, so neither is
+ * enough on its own, but none ends in `.epub`. Anything else is returned untouched, because a
+ * title BookOrbit does not understand is still the one the book claims.
+ */
+function titleFromFileName(value: string): string {
+  const stem = FILE_NAMED_TITLE.exec(value.trim())?.[1];
+  if (!stem) return value;
+  const cleaned = stem.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned || value;
 }
 
 const parser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
   removeNSPrefix: true,
-  isArray: (name) => ['creator', 'identifier', 'subject', 'title', 'meta', 'item'].includes(name),
+  isArray: (name) => ['creator', 'contributor', 'identifier', 'subject', 'title', 'meta', 'item', 'reference'].includes(name),
   textNodeName: '#text',
   allowBooleanAttributes: true,
-  parseTagValue: false, // keep all values as strings — prevents leading-zero loss on ISBNs and numeric year conversion
+  htmlEntities: true,
+  parseTagValue: false, // keep all values as strings to preserve ISBNs with leading zeroes
 });
 
 function toArray<T>(val: T | T[] | undefined): T[] {
@@ -48,19 +91,8 @@ function getText(node: unknown): string {
   return '';
 }
 
-function parseIsbn(raw: string): {
-  isbn10: string | null;
-  isbn13: string | null;
-} {
-  const digits = raw.replace(/[^\dX]/gi, '');
-  if (digits.length === 13) return { isbn10: null, isbn13: digits };
-  if (digits.length === 10) return { isbn10: digits, isbn13: null };
-  return { isbn10: null, isbn13: null };
-}
-
 function parseYear(raw: string): number | null {
-  const match = raw.match(/\d{4}/);
-  return match ? parseInt(match[0], 10) : null;
+  return parsePublishedYear(raw) ?? null;
 }
 
 function parseNumber(raw: string | null): number | null {
@@ -83,14 +115,46 @@ function parseBookOrbitTags(raw: string | null): string[] {
   }
 }
 
-function normalizeCreatorRole(role: string | null | undefined): string {
-  if (!role) return '';
-  const trimmed = role.trim().toLowerCase();
-  if (!trimmed) return '';
-  const pathParts = trimmed.split('/');
-  const withoutPath = pathParts[pathParts.length - 1] ?? trimmed;
-  const colonParts = withoutPath.split(':');
-  return colonParts[colonParts.length - 1] ?? withoutPath;
+// Calibre stores custom-column values in a `calibre:user_metadata` JSON blob keyed by column name,
+// each value carrying the actual value under `#value#`. Used only to fill page count / subtitle / extra tags when null/empty.
+function parseCalibreUserMetadata(raw: string | null): { pageCount: number | null; subtitle: string | null; extraTags: string[] } {
+  const empty = { pageCount: null, subtitle: null, extraTags: [] };
+  if (!raw) return empty;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return empty;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return empty;
+
+  const cols = parsed as Record<string, unknown>;
+  const columnValue = (key: string): unknown => {
+    const col = cols[key];
+    return typeof col === 'object' && col !== null && '#value#' in col ? (col as Record<string, unknown>)['#value#'] : undefined;
+  };
+  const coercePageCount = (v: unknown): number | null => {
+    if (v === undefined || v === null) return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+  };
+  const coerceExtraTags = (v: unknown): string[] => {
+    if (v === undefined || v === null) return [];
+    if (Array.isArray(v)) return v.map((item) => String(item).trim()).filter(Boolean);
+    if (typeof v === 'string')
+      return v
+        .split(v.includes('|') ? '|' : ',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    return [];
+  };
+
+  const pageCount = coercePageCount(columnValue('#pagecount')) ?? coercePageCount(columnValue('#page_count'));
+  const subRaw = columnValue('#subtitle');
+  const subtitle = typeof subRaw === 'string' && subRaw.trim() ? subRaw.trim() : null;
+  const extraTags = coerceExtraTags(columnValue('#extra_tags'));
+  return { pageCount, subtitle, extraTags };
 }
 
 // Build a map of id → array of refining meta nodes (EPUB 3).
@@ -116,6 +180,15 @@ function getRefineValue(refines: Map<string, unknown[]>, id: string, property: s
     if (m['@_property'] === property) return getText(m);
   }
   return null;
+}
+
+function getRefineValues(refines: Map<string, unknown[]>, id: string, property: string): string[] {
+  const values: string[] = [];
+  for (const node of refines.get(id) ?? []) {
+    const m = node as Record<string, unknown>;
+    if (m['@_property'] === property) values.push(getText(m));
+  }
+  return values;
 }
 
 export function parseOpf(xml: string): ParsedOpf {
@@ -150,6 +223,8 @@ export function parseOpf(xml: string): ParsedOpf {
     return null;
   }
 
+  const calibreUser = parseCalibreUserMetadata(propertyMeta('calibre:user_metadata'));
+
   // ── Titles ─────────────────────────────────────────────────────────────────
   let title: string | null = null;
   let subtitle: string | null = null;
@@ -168,109 +243,74 @@ export function parseOpf(xml: string): ParsedOpf {
     }
     title ??= getText(rawTitles[0]);
   }
+  if (title) title = titleFromFileName(title);
   subtitle ??= namedMeta('bookorbit:subtitle');
+  subtitle ??= calibreUser.subtitle;
 
-  // ── Authors ────────────────────────────────────────────────────────────────
+  // ── Authors and narrators ──────────────────────────────────────────────────
   const authors: { name: string; sortName: string | null }[] = [];
-  const rawCreators = toArray(metadata['creator']);
+  const narrators: string[] = [];
+  const seenNarrators = new Set<string>();
 
-  for (const c of rawCreators) {
-    const mo = (typeof c === 'object' && c !== null ? c : {}) as Record<string, unknown>;
-    const name = getText(c);
-    if (!name) continue;
+  // A roleless <dc:creator> is an author by EPUB 2 convention, but a roleless <dc:contributor> is
+  // not: contributors carry packaging tools (`bkp`) and other incidentals, so only an explicit
+  // narrator role is taken from them.
+  const collectPerson = (node: unknown, allowAuthor: boolean): void => {
+    const mo = (typeof node === 'object' && node !== null ? node : {}) as Record<string, unknown>;
+    const name = getText(node);
+    if (!name) return;
 
     const id = mo['@_id'] as string | undefined;
     // EPUB 3: role via refines
-    const role3 = id ? getRefineValue(refineMap, id, 'role') : null;
+    const roles3 = id ? getRefineValues(refineMap, id, 'role') : [];
     // EPUB 2: opf:role attribute
     const role2 = (mo['@_opf:role'] ?? mo['@_role']) as string | undefined;
-    const role = normalizeCreatorRole(role3 ?? role2 ?? 'aut');
-    if (role !== 'aut' && role !== '') continue; // skip editors, illustrators, etc.
+    const roles = readCreatorRoles(roles3, role2);
+
+    if (isNarratorCreator(roles)) {
+      const key = name.toLowerCase();
+      if (!seenNarrators.has(key)) {
+        seenNarrators.add(key);
+        narrators.push(name);
+      }
+    }
+
+    if (!allowAuthor || !isAuthorCreator(roles)) return; // skip editors, illustrators, etc.
 
     // EPUB 3: file-as via refines; EPUB 2: opf:file-as attribute
     const sortName = (id ? getRefineValue(refineMap, id, 'file-as') : null) ?? ((mo['@_opf:file-as'] ?? mo['@_file-as'] ?? null) as string | null);
 
     authors.push({ name, sortName: sortName?.trim() || null });
-  }
+  };
+
+  for (const creator of toArray(metadata['creator'])) collectPerson(creator, true);
+  for (const contributor of toArray(metadata['contributor'])) collectPerson(contributor, false);
 
   // ── Identifiers → ISBN + provider IDs ─────────────────────────────────────
-  let isbn10: string | null = null;
-  let isbn13: string | null = null;
-
-  // Two-pass collection: opf:scheme-based identifiers take priority over urn:-based ones
-  // regardless of document order. Collect both sets first, then resolve.
-  let schemeGoogleBooksId: string | null = null;
-  let schemeGoodreadsId: string | null = null;
-  let schemeAmazonId: string | null = null;
-  let schemeHardcoverId: string | null = null;
-  let schemeOpenLibraryId: string | null = null;
-  let schemeRanobedbId: string | null = null;
-  let schemeItunesId: string | null = null;
-
-  let urnGoogleBooksId: string | null = null;
-  let urnGoodreadsId: string | null = null;
-  let urnAmazonId: string | null = null;
-  let urnHardcoverId: string | null = null;
-  let urnOpenLibraryId: string | null = null;
-  let urnRanobedbId: string | null = null;
-  let urnItunesId: string | null = null;
-
-  for (const ident of toArray(metadata['identifier'])) {
+  const identifiers = toArray(metadata['identifier']).flatMap((ident) => {
     const mo = (typeof ident === 'object' && ident !== null ? ident : {}) as Record<string, unknown>;
-    const scheme = ((mo['@_opf:scheme'] ?? mo['@_scheme'] ?? '') as string).toLowerCase().trim();
-    const value = getText(ident);
-    if (!value) continue;
+    return readOpfIdentifier((mo['@_opf:scheme'] ?? mo['@_scheme'] ?? '') as string, getText(ident));
+  });
 
-    const looksLikeBareIsbn = scheme === '' && /^[\d\s-]{9,17}$/.test(value) && /^\d{9}[\dX]$|^\d{13}$/.test(value.replace(/[\s-]/g, ''));
-    if (scheme === 'isbn' || value.toLowerCase().includes('isbn') || looksLikeBareIsbn) {
-      const parsed = parseIsbn(value);
-      isbn10 ??= parsed.isbn10;
-      isbn13 ??= parsed.isbn13;
-    }
-
-    // opf:scheme-based provider identifiers (preferred format)
-    if (scheme === 'google') schemeGoogleBooksId ??= value || null;
-    if (scheme === 'amazon') schemeAmazonId ??= value || null;
-    if (scheme === 'goodreads') schemeGoodreadsId ??= value || null;
-    if (scheme === 'hardcover') schemeHardcoverId ??= value || null;
-    if (scheme === 'openlibrary') schemeOpenLibraryId ??= value || null;
-    if (scheme === 'ranobedb') schemeRanobedbId ??= value || null;
-    if (scheme === 'itunes') schemeItunesId ??= value || null;
-
-    // urn:-prefixed provider identifiers (legacy / backward-compat)
-    if (value.startsWith('urn:goodreads:')) urnGoodreadsId ??= value.slice('urn:goodreads:'.length) || null;
-    if (value.startsWith('urn:amazon:')) urnAmazonId ??= value.slice('urn:amazon:'.length) || null;
-    if (value.startsWith('urn:hardcover:')) urnHardcoverId ??= value.slice('urn:hardcover:'.length) || null;
-    if (value.startsWith('urn:google:')) urnGoogleBooksId ??= value.slice('urn:google:'.length) || null;
-    if (value.startsWith('urn:openlibrary:')) urnOpenLibraryId ??= value.slice('urn:openlibrary:'.length) || null;
-    if (value.startsWith('urn:ranobedb:')) urnRanobedbId ??= value.slice('urn:ranobedb:'.length) || null;
-    if (value.startsWith('urn:itunes:')) urnItunesId ??= value.slice('urn:itunes:'.length) || null;
-  }
-
-  // opf:scheme wins over urn: when both are present
-  const googleBooksId = schemeGoogleBooksId ?? urnGoogleBooksId;
-  const goodreadsId = schemeGoodreadsId ?? urnGoodreadsId;
-  const amazonId = schemeAmazonId ?? urnAmazonId;
-  const hardcoverId = schemeHardcoverId ?? urnHardcoverId;
-  const openLibraryId = schemeOpenLibraryId ?? urnOpenLibraryId;
-  const ranobedbId = schemeRanobedbId ?? urnRanobedbId;
-  const itunesId = schemeItunesId ?? urnItunesId;
-
+  const isbn13 = pickOpfIdentifier(identifiers, 'isbn13');
+  let isbn10 = pickOpfIdentifier(identifiers, 'isbn10');
   isbn10 ??= propertyMeta('bookorbit:isbn10') ?? namedMeta('bookorbit:isbn10');
 
   // ── Genres and tags ────────────────────────────────────────────────────────
   const genres = toArray(metadata['subject']).map(getText).filter(Boolean);
-  const tags = parseBookOrbitTags(propertyMeta('bookorbit:tags') ?? namedMeta('bookorbit:tags'));
-  const pageCount = parseNumber(propertyMeta('bookorbit:page_count') ?? namedMeta('bookorbit:page_count'));
+  const tagsFromMeta = parseBookOrbitTags(propertyMeta('bookorbit:tags') ?? namedMeta('bookorbit:tags'));
+  const tags = [...new Set([...tagsFromMeta, ...calibreUser.extraTags])];
+  let pageCount = parseNumber(propertyMeta('bookorbit:page_count') ?? namedMeta('bookorbit:page_count'));
+  pageCount ??= calibreUser.pageCount;
   const rating = parseNumber(propertyMeta('bookorbit:rating') ?? namedMeta('bookorbit:rating'));
+  const customMetadata = collectCustomMetadata(rawMetas);
 
   // ── Series (Calibre EPUB2, then EPUB3) ────────────────────────────────────
   let seriesName: string | null = namedMeta('calibre:series');
-  let seriesIndex: number | null = null;
+  let seriesIndex: string | null = null;
   const rawSeriesIdx = namedMeta('calibre:series_index');
   if (rawSeriesIdx) {
-    const idx = parseFloat(rawSeriesIdx);
-    if (!isNaN(idx)) seriesIndex = idx;
+    seriesIndex = readCalibreSeriesIndex(rawSeriesIdx);
   }
 
   if (!seriesName) {
@@ -283,7 +323,7 @@ export function parseOpf(xml: string): ParsedOpf {
         const id = mo['@_id'] as string | undefined;
         if (id) {
           const pos = getRefineValue(refineMap, id, 'group-position');
-          if (pos) seriesIndex = parseFloat(pos) || null;
+          if (pos) seriesIndex = parseSeriesIndex(pos);
         }
         break;
       }
@@ -293,11 +333,65 @@ export function parseOpf(xml: string): ParsedOpf {
   // ── Scalar fields ──────────────────────────────────────────────────────────
   const descriptionNode = toArray(metadata['description'])[0];
   const description = getText(descriptionNode) || null;
-  const publisher = getText(metadata['publisher']) || null;
-  const language = getText(metadata['language']) || null;
+  const publisher = getText(toArray(metadata['publisher'])[0]) || null;
+  const language = getText(toArray(metadata['language'])[0]) || null;
 
   const rawDate = toArray(metadata['date'])[0];
-  const publishedYear = rawDate ? parseYear(getText(rawDate)) : null;
+  const rawDateText = rawDate ? getText(rawDate) : null;
+  const publishedDate = rawDateText ? (parsePublishedDateKey(rawDateText) ?? null) : null;
+  const publishedYear = rawDateText ? parseYear(rawDateText) : null;
+
+  // ── Cover href (for sidecar OPFs linking to a sibling image file) ──────────
+  // Priority 1: EPUB2 <guide><reference type="cover" href="..."/>
+  // Priority 2: EPUB3 <manifest><item properties="cover-image" href="..."/>
+  // Priority 3: Calibre <meta name="cover" content="manifest-item-id"/> -> manifest lookup
+  let coverHref: string | null = null;
+
+  const guide = (pkg['guide'] ?? {}) as Record<string, unknown>;
+  for (const ref of toArray(guide['reference'])) {
+    const ro = (typeof ref === 'object' && ref !== null ? ref : {}) as Record<string, unknown>;
+    const type = ((ro['@_type'] as string | undefined) ?? '').toLowerCase().trim();
+    if (type === 'cover') {
+      const href = ((ro['@_href'] as string | undefined) ?? '').trim();
+      if (href) {
+        coverHref = href;
+        break;
+      }
+    }
+  }
+
+  const manifest = (pkg['manifest'] ?? {}) as Record<string, unknown>;
+  const manifestItems = toArray(manifest['item']);
+
+  if (!coverHref) {
+    for (const item of manifestItems) {
+      const io = (typeof item === 'object' && item !== null ? item : {}) as Record<string, unknown>;
+      const props = ((io['@_properties'] as string | undefined) ?? '').split(/\s+/);
+      if (props.includes('cover-image')) {
+        const href = ((io['@_href'] as string | undefined) ?? '').trim();
+        if (href) {
+          coverHref = href;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!coverHref) {
+    const coverItemId = namedMeta('cover');
+    if (coverItemId) {
+      for (const item of manifestItems) {
+        const io = (typeof item === 'object' && item !== null ? item : {}) as Record<string, unknown>;
+        if ((io['@_id'] as string | undefined) === coverItemId) {
+          const href = ((io['@_href'] as string | undefined) ?? '').trim();
+          if (href) {
+            coverHref = href;
+            break;
+          }
+        }
+      }
+    }
+  }
 
   return {
     title: title || null,
@@ -306,6 +400,7 @@ export function parseOpf(xml: string): ParsedOpf {
     isbn10,
     isbn13,
     publisher,
+    publishedDate,
     publishedYear,
     language: language || null,
     pageCount,
@@ -313,14 +408,40 @@ export function parseOpf(xml: string): ParsedOpf {
     seriesName: seriesName || null,
     seriesIndex,
     authors,
+    narrators,
     genres,
     tags,
-    googleBooksId,
-    goodreadsId,
-    amazonId,
-    hardcoverId,
-    openLibraryId,
-    ranobedbId,
-    itunesId,
+    googleBooksId: pickOpfIdentifier(identifiers, 'googleBooksId'),
+    goodreadsId: pickOpfIdentifier(identifiers, 'goodreadsId'),
+    amazonId: pickOpfIdentifier(identifiers, 'amazonId'),
+    hardcoverId: pickOpfIdentifier(identifiers, 'hardcoverId'),
+    hardcoverEditionId: pickOpfIdentifier(identifiers, 'hardcoverEditionId'),
+    openLibraryId: pickOpfIdentifier(identifiers, 'openLibraryId'),
+    ranobedbId: pickOpfIdentifier(identifiers, 'ranobedbId'),
+    koboId: pickOpfIdentifier(identifiers, 'koboId'),
+    lubimyczytacId: pickOpfIdentifier(identifiers, 'lubimyczytacId'),
+    aladinId: pickOpfIdentifier(identifiers, 'aladinId'),
+    itunesId: pickOpfIdentifier(identifiers, 'itunesId'),
+    customMetadata,
+    coverHref,
+    renditionLayout: propertyMeta('rendition:layout'),
   };
+}
+
+function collectCustomMetadata(rawMetas: unknown[]): Record<string, string> {
+  const custom: Record<string, string> = {};
+  const prefix = 'bookorbit:custom:';
+  for (const meta of rawMetas) {
+    if (typeof meta !== 'object' || meta === null) continue;
+    const node = meta as Record<string, unknown>;
+    const name = typeof node['@_name'] === 'string' ? node['@_name'] : '';
+    const property = typeof node['@_property'] === 'string' ? node['@_property'] : '';
+    const keySource = name.startsWith(prefix) ? name : property.startsWith(prefix) ? property : '';
+    if (!keySource) continue;
+    const key = keySource.slice(prefix.length);
+    if (!/^[a-z0-9][a-z0-9_]{0,99}$/.test(key)) continue;
+    const content = typeof node['@_content'] === 'string' ? node['@_content'].trim() : getText(meta);
+    if (content) custom[key] = content;
+  }
+  return custom;
 }

@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
-import { Loader2, AlertCircle } from 'lucide-vue-next'
+import { CircleAlert, LoaderCircle } from '@lucide/vue'
 import { useAuth } from '@/features/auth/composables/useAuth'
+import AuthAlert from './components/AuthAlert.vue'
+import AuthShell from './components/AuthShell.vue'
 
+const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const { loginWithMagicLink } = useAuth()
@@ -21,7 +25,7 @@ onMounted(async () => {
 
   if (!token) {
     status.value = 'error'
-    errorMessage.value = 'No token provided'
+    errorMessage.value = t('auth.magicLink.errors.noToken')
     return
   }
 
@@ -29,7 +33,7 @@ onMounted(async () => {
     await loginWithMagicLink(token)
   } catch (e) {
     status.value = 'error'
-    errorMessage.value = e instanceof Error ? e.message : 'Login failed'
+    errorMessage.value = e instanceof Error ? e.message : t('auth.magicLink.loginFailed')
   }
 })
 
@@ -39,28 +43,22 @@ function goToLogin() {
 </script>
 
 <template>
-  <div class="min-h-screen flex items-center justify-center bg-background px-4">
-    <div class="w-full max-w-sm text-center">
-      <div v-if="status === 'loading'" class="space-y-4">
-        <Loader2 :size="32" class="mx-auto text-primary animate-spin" />
-        <p class="text-sm text-muted-foreground">Signing you in...</p>
-      </div>
+  <AuthShell :heading="status === 'loading' ? t('auth.magicLink.signingIn') : t('auth.magicLink.loginFailed')">
+    <div v-if="status === 'loading'" class="flex py-2" role="status" :aria-label="t('auth.magicLink.signingIn')">
+      <LoaderCircle :size="24" class="animate-spin text-primary" aria-hidden="true" />
+    </div>
 
-      <div v-else class="space-y-4">
-        <div class="mx-auto w-12 h-12 rounded-full bg-destructive/10 flex items-center justify-center">
-          <AlertCircle :size="24" class="text-destructive" />
-        </div>
-        <div>
-          <p class="text-base font-semibold text-foreground">Login failed</p>
-          <p class="mt-1 text-sm text-muted-foreground">{{ errorMessage }}</p>
-        </div>
+    <template v-else>
+      <AuthAlert :icon="CircleAlert">{{ errorMessage }}</AuthAlert>
+      <p class="mt-6 text-sm">
         <button
-          class="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 transition-colors"
+          type="button"
+          class="font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           @click="goToLogin"
         >
-          Go to login
+          {{ t('auth.magicLink.goToLogin') }}
         </button>
-      </div>
-    </div>
-  </div>
+      </p>
+    </template>
+  </AuthShell>
 </template>

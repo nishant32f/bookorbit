@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 
 import { AUDIO_BOOK_FILE_WRITE_FIELDS, type WriteResult } from '@bookorbit/types';
 import { AUDIO_WRITE_FORMATS, FORMAT_FLAC, FORMAT_M4A, FORMAT_M4B, FORMAT_MP3 } from '../../file-write.constants';
-import type { BookWritePayload } from '../../interfaces/book-write-payload.interface';
+import { type BookWritePayload, publishedDateText } from '../../interfaces/book-write-payload.interface';
 import type { FormatWriter } from '../../interfaces/format-writer.interface';
 import type { FormatWriteOptions } from '../../interfaces/format-write-options.interface';
 import { AudioMetadataEmbedder, type AudioMetadataArg } from './audio-metadata-embedder';
@@ -20,7 +20,7 @@ export class AudioFormatWriter implements FormatWriter {
 
   async write(filePath: string, payload: BookWritePayload, options: FormatWriteOptions): Promise<WriteResult> {
     const start = Date.now();
-    const metadata = buildAudioMetadataArgs(payload, options);
+    const metadata = buildAudioMetadataArgs(payload, options, this.format);
     const fieldsWritten = resolveFieldsWritten(payload, options, metadata);
 
     if (fieldsWritten.length === 0) {
@@ -34,6 +34,7 @@ export class AudioFormatWriter implements FormatWriter {
     await this.embedder.embedMetadata(filePath, this.format, {
       coverBytes: hasWritableCover(payload, options) ? payload.coverBytes : null,
       metadata,
+      chapters: options.chapters ?? null,
     });
     return { status: 'success', fieldsWritten, durationMs: Date.now() - start };
   }
@@ -67,14 +68,17 @@ export class FlacAudioFormatWriter extends AudioFormatWriter {
   }
 }
 
-function buildAudioMetadataArgs(payload: BookWritePayload, options: FormatWriteOptions): AudioMetadataArg[] {
+function buildAudioMetadataArgs(payload: BookWritePayload, options: FormatWriteOptions, format?: string): AudioMetadataArg[] {
   const metadata: AudioMetadataArg[] = [];
+  const isMp4Audio = format === FORMAT_M4B || format === FORMAT_M4A;
 
   if (canWriteField(payload, options, 'title')) {
     pushFormatMetadata(metadata, 'album', textValue(payload.title));
-    pushFormatMetadata(metadata, 'title', options.isMultiTrackAudio ? textValue(options.trackTitle) : textValue(payload.title));
-    if (options.isMultiTrackAudio && options.trackNumber && options.trackTotal) {
-      pushFormatMetadata(metadata, 'track', `${options.trackNumber}/${options.trackTotal}`);
+    if (!options.preserveTrackIdentity) {
+      pushFormatMetadata(metadata, 'title', options.isMultiTrackAudio ? textValue(options.trackTitle) : textValue(payload.title));
+      if (options.isMultiTrackAudio && options.trackNumber && options.trackTotal) {
+        pushFormatMetadata(metadata, 'track', `${options.trackNumber}/${options.trackTotal}`);
+      }
     }
   }
 
@@ -94,9 +98,12 @@ function buildAudioMetadataArgs(payload: BookWritePayload, options: FormatWriteO
   }
 
   if (canWriteField(payload, options, 'publishedYear')) {
+    const date = publishedDateText(payload) ?? (payload.publishedYear == null ? '' : String(payload.publishedYear));
     const year = payload.publishedYear == null ? '' : String(payload.publishedYear);
-    pushFormatMetadata(metadata, 'date', year);
+    pushFormatMetadata(metadata, 'date', date);
     pushFormatMetadata(metadata, 'year', year);
+  } else if (canWriteField(payload, options, 'publishedDate')) {
+    pushFormatMetadata(metadata, 'date', publishedDateText(payload) ?? '');
   }
 
   if (canWriteField(payload, options, 'publisher')) {
@@ -120,17 +127,25 @@ function buildAudioMetadataArgs(payload: BookWritePayload, options: FormatWriteO
   }
 
   if (canWriteField(payload, options, 'seriesName')) {
-    pushFormatMetadata(metadata, 'series', textValue(payload.seriesName));
+    const seriesName = textValue(payload.seriesName);
+    pushFormatMetadata(metadata, 'series', seriesName);
+    if (isMp4Audio) pushFormatMetadata(metadata, 'show', seriesName);
   }
 
   if (canWriteField(payload, options, 'seriesIndex')) {
-    pushFormatMetadata(metadata, 'series-part', payload.seriesIndex == null ? '' : String(payload.seriesIndex));
+    const seriesIndex = payload.seriesIndex == null ? '' : String(payload.seriesIndex);
+    pushFormatMetadata(metadata, 'series-part', seriesIndex);
+    if (isMp4Audio) pushFormatMetadata(metadata, 'episode_id', seriesIndex);
   }
 
   if (canWriteField(payload, options, 'audibleId')) {
     const audibleId = textValue(payload.audibleId);
     pushFormatMetadata(metadata, 'asin', audibleId);
     pushFormatMetadata(metadata, 'audible_asin', audibleId);
+  }
+
+  if (canWriteField(payload, options, 'librofmId')) {
+    pushFormatMetadata(metadata, 'librofm_isbn', textValue(payload.librofmId));
   }
 
   return metadata;
@@ -153,10 +168,14 @@ function resolveFieldsWritten(payload: BookWritePayload, options: FormatWriteOpt
     fieldsWritten.push('coverBytes');
   }
 
+  if (options.chapters) {
+    fieldsWritten.push('chapters');
+  }
+
   return fieldsWritten;
 }
 
-function canWriteField<K extends keyof BookWritePayload>(payload: BookWritePayload, options: FormatWriteOptions, key: K): boolean {
+function canWriteField<K extends AudioBookFileWriteField>(payload: BookWritePayload, options: FormatWriteOptions, key: K): boolean {
   return options.fieldMask.has(key) && Object.prototype.hasOwnProperty.call(payload, key);
 }
 

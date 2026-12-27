@@ -1,104 +1,71 @@
-import { Inject, Injectable } from '@nestjs/common';
-import { and, eq, ilike, isNotNull } from 'drizzle-orm';
-import { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { Injectable } from '@nestjs/common';
 
-import { DB } from '../../db';
-import * as schema from '../../db/schema';
-import { authors, bookMetadata, collections, genres, narrators, tags } from '../../db/schema';
-
-type Db = NodePgDatabase<typeof schema>;
-type SearchResult = { name: string };
-type SearchResultWithId = { id: number; name: string };
-type NamedTable = typeof authors | typeof genres | typeof tags | typeof narrators;
-type NamedTableWithId = typeof genres | typeof tags;
-type MetadataTextColumn = typeof bookMetadata.publisher | typeof bookMetadata.seriesName | typeof bookMetadata.language;
-
-const DEFAULT_SEARCH_LIMIT = 15;
-const COLLECTION_SEARCH_LIMIT = 20;
-const LIKE_SPECIAL_CHARS = /[%_\\]/g;
+import type { RequestUser } from '../../common/types/request-user';
+import { LibraryService } from '../library/library.service';
+import { CatalogRepository, type CatalogSearchScope } from './catalog.repository';
 
 @Injectable()
 export class CatalogService {
-  constructor(@Inject(DB) private readonly db: Db) {}
+  constructor(
+    private readonly catalogRepository: CatalogRepository,
+    private readonly libraryService: LibraryService,
+  ) {}
 
-  searchAuthors(q: string): Promise<SearchResult[]> {
-    return this.searchByName(q, authors);
+  searchAuthors(user: RequestUser, q: string) {
+    return this.searchVisible(user, q, (scope) => this.catalogRepository.searchAuthors(q, scope));
   }
 
-  searchGenres(q: string): Promise<SearchResultWithId[]> {
-    return this.searchByNameWithId(q, genres);
+  searchGenres(user: RequestUser, q: string) {
+    return this.searchVisible(user, q, (scope) => this.catalogRepository.searchGenres(q, scope));
   }
 
-  searchTags(q: string): Promise<SearchResultWithId[]> {
-    return this.searchByNameWithId(q, tags);
+  searchStoryArcs(user: RequestUser, q: string) {
+    return this.searchVisible(user, q, (scope) => this.catalogRepository.searchStoryArcs(q, scope));
   }
 
-  searchNarrators(q: string): Promise<SearchResult[]> {
-    return this.searchByName(q, narrators);
+  searchTags(user: RequestUser, q: string) {
+    return this.searchVisible(user, q, (scope) => this.catalogRepository.searchTags(q, scope));
   }
 
-  searchPublishers(q: string): Promise<SearchResult[]> {
-    return this.searchDistinctMetadataField(q, bookMetadata.publisher);
+  searchNarrators(user: RequestUser, q: string) {
+    return this.searchVisible(user, q, (scope) => this.catalogRepository.searchNarrators(q, scope));
   }
 
-  searchSeries(q: string): Promise<SearchResult[]> {
-    return this.searchDistinctMetadataField(q, bookMetadata.seriesName);
+  searchPublishers(user: RequestUser, q: string) {
+    return this.searchVisible(user, q, (scope) => this.catalogRepository.searchPublishers(q, scope));
   }
 
-  searchLanguages(q: string): Promise<SearchResult[]> {
-    return this.searchDistinctMetadataField(q, bookMetadata.language);
+  searchSeries(user: RequestUser, q: string) {
+    return this.searchVisible(user, q, (scope) => this.catalogRepository.searchSeries(q, scope));
   }
 
-  searchCollections(userId: number, q: string): Promise<SearchResult[]> {
-    const pattern = this.toContainsPattern(q);
-    if (!pattern) return Promise.resolve([]);
-
-    return this.db
-      .select({ name: collections.name })
-      .from(collections)
-      .where(and(eq(collections.userId, userId), ilike(collections.name, pattern)))
-      .orderBy(collections.name)
-      .limit(COLLECTION_SEARCH_LIMIT);
+  /**
+   * A blank term lists every language the user can see rather than nothing: languages are a short
+   * list, and the iOS library filter offers all of them at once. Every other suggestion endpoint
+   * still needs a term.
+   */
+  searchLanguages(user: RequestUser, q: string) {
+    if (!q.trim()) return this.inVisibleScope(user, (scope) => this.catalogRepository.listLanguages(scope));
+    return this.searchVisible(user, q, (scope) => this.catalogRepository.searchLanguages(q, scope));
   }
 
-  private searchByName(q: string, table: NamedTable): Promise<SearchResult[]> {
-    const pattern = this.toContainsPattern(q);
-    if (!pattern) return Promise.resolve([]);
-
-    return this.db.select({ name: table.name }).from(table).where(ilike(table.name, pattern)).orderBy(table.name).limit(DEFAULT_SEARCH_LIMIT);
+  searchCollections(userId: number, q: string) {
+    return this.catalogRepository.searchCollections(userId, q);
   }
 
-  private searchByNameWithId(q: string, table: NamedTableWithId): Promise<SearchResultWithId[]> {
-    const pattern = this.toContainsPattern(q);
-    if (!pattern) return Promise.resolve([]);
+  private async searchVisible<T>(user: RequestUser, q: string, search: (scope: CatalogSearchScope) => Promise<T[]>): Promise<T[]> {
+    if (!q.trim()) return [];
 
-    return this.db
-      .select({ id: table.id, name: table.name })
-      .from(table)
-      .where(ilike(table.name, pattern))
-      .orderBy(table.name)
-      .limit(DEFAULT_SEARCH_LIMIT);
+    return this.inVisibleScope(user, search);
   }
 
-  private async searchDistinctMetadataField(q: string, column: MetadataTextColumn): Promise<SearchResult[]> {
-    const pattern = this.toContainsPattern(q);
-    if (!pattern) return [];
+  private async inVisibleScope<T>(user: RequestUser, search: (scope: CatalogSearchScope) => Promise<T[]>): Promise<T[]> {
+    const libraryIds = await this.libraryService.findAccessibleLibraryIds(user);
+    if (libraryIds.length === 0) return [];
 
-    const rows = await this.db
-      .selectDistinct({ name: column })
-      .from(bookMetadata)
-      .where(and(isNotNull(column), ilike(column, pattern)))
-      .orderBy(column)
-      .limit(DEFAULT_SEARCH_LIMIT);
-
-    return rows.filter((row): row is SearchResult => row.name !== null);
-  }
-
-  private toContainsPattern(q: string): string | null {
-    const term = q.trim();
-    if (!term) return null;
-
-    const escaped = term.replace(LIKE_SPECIAL_CHARS, '\\$&');
-    return `%${escaped}%`;
+    return search({
+      libraryIds,
+      contentFilters: user.isSuperuser ? undefined : user.contentFilters,
+    });
   }
 }

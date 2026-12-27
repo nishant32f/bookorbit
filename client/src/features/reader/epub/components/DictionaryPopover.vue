@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Volume2, RefreshCw } from 'lucide-vue-next'
-import type { DictionaryResult } from '@bookorbit/types'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { Volume2, RefreshCw } from '@lucide/vue'
+import type { DictionaryEntry, DictionaryResult } from '@bookorbit/types'
 import { useDictionary } from '../composables/useDictionary'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   word: string
@@ -26,6 +29,32 @@ const popoverStyle = ref({
   top: '0px',
 })
 let resizeObserver: ResizeObserver | null = null
+
+interface SenseGroup {
+  word: string
+  isLemma: boolean
+  entries: DictionaryEntry[]
+}
+
+/**
+ * Keeps senses borrowed from a resolved lemma under their own heading, so a
+ * reader looking up "candelabras" can tell which meaning belongs to which form.
+ */
+const senseGroups = computed<SenseGroup[]>(() => {
+  const res = result.value
+  if (!res) return []
+
+  const groups: SenseGroup[] = []
+  for (const entry of res.entries) {
+    const current = groups[groups.length - 1]
+    if (current && current.word === entry.sourceWord) {
+      current.entries.push(entry)
+      continue
+    }
+    groups.push({ word: entry.sourceWord, isLemma: entry.sourceWord !== res.word, entries: [entry] })
+  }
+  return groups
+})
 
 const VIEWPORT_MARGIN = 8
 const FALLBACK_WIDTH = 288
@@ -129,15 +158,15 @@ watch([loading, result, notFound, hasError], async () => {
         <!-- Not found -->
         <div v-else-if="notFound" class="p-3">
           <p class="text-sm font-medium text-foreground mb-0.5">{{ word }}</p>
-          <p class="text-xs text-muted-foreground">No definition found</p>
+          <p class="text-xs text-muted-foreground">{{ t('reader.dictionary.noDefinition') }}</p>
         </div>
 
         <!-- Error -->
         <div v-else-if="hasError" class="p-3">
-          <p class="text-sm text-destructive mb-2">Could not load definition</p>
+          <p class="text-sm text-destructive mb-2">{{ t('reader.dictionary.loadError') }}</p>
           <button class="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors" @click="handleRetry">
             <RefreshCw :size="12" />
-            Retry
+            {{ t('reader.retry') }}
           </button>
         </div>
 
@@ -148,20 +177,25 @@ watch([loading, result, notFound, hasError], async () => {
             <span v-if="result.phonetic" class="text-xs text-muted-foreground italic">{{ result.phonetic }}</span>
             <button
               v-if="result.audioUrl"
-              class="ml-auto flex items-center justify-center w-6 h-6 rounded hover:bg-muted transition-colors text-muted-foreground hover:text-foreground shrink-0"
+              class="ml-auto flex items-center justify-center w-6 h-6 rounded-xs hover:bg-muted transition-colors text-muted-foreground hover:text-foreground shrink-0"
               @click="playAudio(result.audioUrl!)"
             >
               <Volume2 :size="13" />
             </button>
           </div>
 
-          <div v-for="entry in result.entries" :key="entry.partOfSpeech" class="space-y-1">
-            <p class="text-[10px] font-medium uppercase tracking-wide text-primary">{{ entry.partOfSpeech }}</p>
-            <ul class="space-y-0.5">
-              <li v-for="(def, i) in entry.definitions" :key="i" class="text-xs text-foreground leading-relaxed">
-                {{ def.definition }}
-              </li>
-            </ul>
+          <div v-for="group in senseGroups" :key="group.word" class="space-y-1">
+            <p v-if="group.isLemma" class="text-xs font-semibold text-foreground pt-2 border-t border-border">
+              {{ group.word }}
+            </p>
+            <div v-for="entry in group.entries" :key="`${group.word}:${entry.partOfSpeech}`" class="space-y-1">
+              <p class="text-[10px] font-medium uppercase tracking-wide text-primary">{{ entry.partOfSpeech }}</p>
+              <ul class="space-y-0.5">
+                <li v-for="(def, i) in entry.definitions" :key="i" class="text-xs text-foreground leading-relaxed">
+                  {{ def.definition }}
+                </li>
+              </ul>
+            </div>
           </div>
         </div>
       </div>

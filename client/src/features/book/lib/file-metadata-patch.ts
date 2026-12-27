@@ -6,6 +6,7 @@ const FILE_METADATA_PATCH_FIELDS = [
   'subtitle',
   'description',
   'publisher',
+  'publishedDate',
   'publishedYear',
   'language',
   'pageCount',
@@ -17,11 +18,16 @@ const FILE_METADATA_PATCH_FIELDS = [
   'goodreadsId',
   'amazonId',
   'hardcoverId',
+  'hardcoverEditionId',
   'openLibraryId',
   'itunesId',
   'audibleId',
+  'librofmId',
+  'koboId',
   'comicvineId',
   'ranobedbId',
+  'lubimyczytacId',
+  'aladinId',
   'authors',
   'genres',
   'narrators',
@@ -39,6 +45,9 @@ export function buildFileMetadataPatch(meta: FileMetadata): MetadataPatch {
 
   if (meta.comicMetadata !== undefined) {
     patch.comicMetadata = meta.comicMetadata
+  }
+  if (meta.customMetadata !== undefined) {
+    patch.customMetadata = meta.customMetadata
   }
 
   return patch

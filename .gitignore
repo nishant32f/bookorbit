@@ -2,8 +2,10 @@ node_modules/
 dist/
 .env
 .env.local
+.bookorbit-session.json
 client/.env
 server/.env
+server/.venv/
 *.local
 data
 
@@ -28,6 +30,7 @@ local/
 # Build artifacts
 coverage/
 *.tsbuildinfo
+server/src/metadata.ts
 
 # Test results (generated artifacts - uploaded to CI, not committed)
 test-results/
@@ -37,3 +40,6 @@ test-results/
 
 # vite-plugin-pwa dev service worker output
 dev-dist
+
+# Poedit writes compiled catalogs beside the .po files; the plugin reads .po only.
+koreader-plugin/bookorbit.koplugin/l10n/*.mo

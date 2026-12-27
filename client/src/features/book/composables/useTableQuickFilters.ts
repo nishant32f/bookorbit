@@ -1,7 +1,13 @@
-import type { Rule, RuleField, TableViewType } from '@bookorbit/types'
-import type { ColumnId } from './tableColumnSchema'
+import type { Rule, StaticRuleField, TableViewType } from '@bookorbit/types'
+import { i18n } from '@/i18n'
 
-const TEXT_FIELD_MAP: Partial<Record<ColumnId, RuleField>> = {
+// Resolved through the global composer because this runs outside a component setup; the template
+// that calls it still re-renders on a language change.
+const t = i18n.global.t
+
+type QuickFilterField = Exclude<StaticRuleField, 'communityRating' | 'communityRatingCount'>
+
+const TEXT_FIELD_MAP: Partial<Record<string, QuickFilterField>> = {
   title: 'title',
   seriesName: 'series',
   publisher: 'publisher',
@@ -10,32 +16,34 @@ const TEXT_FIELD_MAP: Partial<Record<ColumnId, RuleField>> = {
   subtitle: 'description',
 }
 
-const VALUE_FIELD_MAP: Partial<Record<ColumnId, RuleField>> = {
+const VALUE_FIELD_MAP: Partial<Record<string, QuickFilterField>> = {
   authors: 'author',
   genres: 'genre',
   tags: 'tag',
   readStatus: 'readStatus',
   rating: 'rating',
   pageCount: 'pageCount',
+  publishedDate: 'publishedDate',
   publishedYear: 'publishedYear',
   metadataScore: 'metadataScore',
 }
 
 export function useTableQuickFilters(viewType: TableViewType) {
-  function getQuickFilterOptions(colId: ColumnId): { key: string; label: string }[] {
+  function getQuickFilterOptions(colId: string): { key: string; label: string }[] {
     if (viewType !== 'library') return []
 
     if (colId === 'format') {
       return [
-        { key: 'present', label: 'Filter to present files' },
-        { key: 'missing', label: 'Filter to missing files' },
+        { key: 'present', label: t('book.table.quickFilter.presentFiles') },
+        { key: 'missing', label: t('book.table.quickFilter.missingFiles') },
       ]
     }
 
     if (colId === 'cover') {
       return [
-        { key: 'present', label: 'Filter to books with covers' },
-        { key: 'missing', label: 'Filter to books missing covers' },
+        { key: 'present', label: t('book.table.quickFilter.withCovers') },
+        { key: 'missing', label: t('book.table.quickFilter.missingCovers') },
+        { key: 'missingAudio', label: t('book.table.quickFilter.missingAudioCovers') },
       ]
     }
 
@@ -53,21 +61,23 @@ export function useTableQuickFilters(viewType: TableViewType) {
         'readStatus',
         'rating',
         'pageCount',
+        'publishedDate',
         'publishedYear',
         'metadataScore',
       ].includes(colId)
     ) {
       return [
-        { key: 'present', label: 'Filter to rows with values' },
-        { key: 'missing', label: 'Filter to empty rows' },
+        { key: 'present', label: t('book.table.quickFilter.withValues') },
+        { key: 'missing', label: t('book.table.quickFilter.emptyRows') },
       ]
     }
 
     return []
   }
 
-  function buildQuickFilterRule(colId: ColumnId, key: string): Rule | null {
+  function buildQuickFilterRule(colId: string, key: string): Rule | null {
     if (colId === 'format') return { type: 'rule', field: 'fileAvailability', operator: key === 'missing' ? 'isMissing' : 'isPresent' }
+    if (colId === 'cover' && key === 'missingAudio') return { type: 'rule', field: 'audioCover', operator: 'isMissing' }
     if (colId === 'cover') return { type: 'rule', field: 'cover', operator: key === 'missing' ? 'isMissing' : 'isPresent' }
 
     const textField = TEXT_FIELD_MAP[colId]

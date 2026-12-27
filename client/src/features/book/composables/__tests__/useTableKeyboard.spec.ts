@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { ref, type Ref } from 'vue'
 import type { BookCard } from '@bookorbit/types'
 import { useTableKeyboard } from '../useTableKeyboard'
-import type { ColumnDef, ColumnId } from '../useTableColumns'
+import type { ColumnDef } from '../useTableColumns'
 
 function makeBook(overrides: Partial<BookCard> = {}): BookCard {
   return {
@@ -31,8 +31,8 @@ describe('useTableKeyboard', () => {
   let books: BookCard[]
   let displayColumns: Ref<ColumnDef[]>
   let activeCellKey: Ref<string | null>
-  let onActivate: (book: BookCard, colId: ColumnId) => void
-  let onSelect: (id: number, event: MouseEvent) => void
+  let onActivate: (book: BookCard, colId: string) => void
+  let onSelect: (book: BookCard, event: MouseEvent) => void
   let scrollToIndexSpy: ReturnType<typeof vi.fn>
 
   function createKeyboard() {
@@ -57,8 +57,8 @@ describe('useTableKeyboard', () => {
     books = [makeBook({ id: 1, title: 'Book A' }), makeBook({ id: 2, title: 'Book B' }), makeBook({ id: 3, title: 'Book C' })]
     displayColumns = ref(makeColumns())
     activeCellKey = ref(null)
-    onActivate = vi.fn<(book: BookCard, colId: ColumnId) => void>()
-    onSelect = vi.fn<(id: number, event: MouseEvent) => void>()
+    onActivate = vi.fn<(book: BookCard, colId: string) => void>()
+    onSelect = vi.fn<(book: BookCard, event: MouseEvent) => void>()
     scrollToIndexSpy = vi.fn<() => void>()
   })
 
@@ -180,7 +180,7 @@ describe('useTableKeyboard', () => {
     })
     keyboard.handleTableKeydown(keyEvent('ArrowDown'))
     keyboard.handleTableKeydown(keyEvent(' '))
-    expect(onSelect).toHaveBeenCalledWith(1, expect.anything())
+    expect(onSelect).toHaveBeenCalledWith(books[0], expect.anything())
   })
 
   it('does nothing when activeCell is set', () => {

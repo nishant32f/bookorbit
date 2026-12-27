@@ -80,6 +80,19 @@ describe('AppSettingsRepository', () => {
     });
   });
 
+  describe('findExistingLibraryIds', () => {
+    it('returns matching library IDs', async () => {
+      db.where.mockResolvedValue([{ id: 2 }, { id: 4 }]);
+
+      await expect(repo.findExistingLibraryIds([2, 4])).resolves.toEqual([2, 4]);
+    });
+
+    it('returns empty array without querying when no IDs are provided', async () => {
+      await expect(repo.findExistingLibraryIds([])).resolves.toEqual([]);
+      expect(db.select).not.toHaveBeenCalled();
+    });
+  });
+
   describe('updateByKey', () => {
     it('returns updated setting when key exists', async () => {
       const setting = { key: 'allow_registration', value: 'false' };
@@ -102,6 +115,25 @@ describe('AppSettingsRepository', () => {
 
     it('resolves without error', async () => {
       await expect(repo.upsert('key', 'value')).resolves.toBeUndefined();
+    });
+  });
+
+  describe('upsertMany', () => {
+    it('writes all settings in one conflict-safe statement', async () => {
+      const settings = [
+        { key: 'book_dock_auto_fetch_metadata', value: 'false' },
+        { key: 'book_dock_auto_finalize_threshold', value: '90' },
+      ];
+
+      await repo.upsertMany(settings);
+
+      expect(db.values).toHaveBeenCalledWith(settings);
+      expect(db.onConflictDoUpdate).toHaveBeenCalledOnce();
+    });
+
+    it('does not query for an empty update', async () => {
+      await repo.upsertMany([]);
+      expect(db.insert).not.toHaveBeenCalled();
     });
   });
 });

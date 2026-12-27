@@ -1,9 +1,10 @@
 import { Inject, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
+import { watch, type FSWatcher } from 'chokidar';
 import { eq } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { stat } from 'fs/promises';
 import { dirname, sep } from 'path';
-import type { AsyncSubscription } from '@parcel/watcher';
+import { SelfWriteRegistry } from '../../common/services/self-write-registry.service';
+import { normalizeWatchEvent, waitForWatcherReady, type WatchEventType } from '../../common/utils/fs-watch.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 
 import { DB } from '../../db';
@@ -12,10 +13,9 @@ import { libraries, libraryFolders } from '../../db/schema';
 import { ScanGateway } from './scan.gateway';
 import { ScannerService } from './scanner.service';
 import { FileEventProcessorService, type FileEventResult } from './file-event-processor.service';
-import { classifyFile } from './lib/classify';
 
 type Db = NodePgDatabase<typeof schema>;
-type EventType = 'delete' | 'create';
+type EventType = WatchEventType;
 
 export const WATCHER_DEBOUNCE_MS = 500;
 const DEBOUNCE_MS = WATCHER_DEBOUNCE_MS;
@@ -27,7 +27,7 @@ const RECONCILE_MS = 30 * 60 * 1_000;
 @Injectable()
 export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(FileWatcherService.name);
-  private readonly subscriptions = new Map<number, AsyncSubscription[]>();
+  private readonly subscriptions = new Map<number, FSWatcher[]>();
   private readonly watchedLibraryPaths = new Map<number, string[]>();
   private readonly pendingTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; type: EventType; libraryId: number }>();
   private readonly pendingFolderScanTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; libraryId: number }>();
@@ -35,6 +35,8 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
   private pendingCrossLibraryReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly suppressedDirScans = new Map<number, Set<string>>();
   private readonly suppressedDirScanTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Watchers kept alive but detached from event delivery while their library moves its own files. */
+  private readonly pausedWatchers = new Map<number, FSWatcher[]>();
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -42,6 +44,7 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     private readonly processor: FileEventProcessorService,
     private readonly gateway: ScanGateway,
     private readonly scannerService: ScannerService,
+    private readonly selfWriteRegistry: SelfWriteRegistry,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -57,6 +60,7 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
           await this.startWatcher(
             lib.id,
             folders.map((f) => f.path),
+            lib.readOnly,
           );
         } catch (err) {
           failedWatcherCount += 1;
@@ -105,8 +109,13 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
       this.suppressedDirScanTimers.clear();
       this.suppressedDirScans.clear();
       for (const subs of this.subscriptions.values()) {
-        for (const sub of subs) await sub.unsubscribe();
+        for (const sub of subs) await sub.close();
       }
+      // A run that was still in flight can leave a paused watcher behind; it owns handles too.
+      for (const subs of this.pausedWatchers.values()) {
+        for (const sub of subs) await sub.close();
+      }
+      this.pausedWatchers.clear();
       this.subscriptions.clear();
       this.watchedLibraryPaths.clear();
       this.logger.log(`[${event}] [end] durationMs=${Date.now() - startedAt} - watcher destroy completed`);
@@ -131,14 +140,19 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     try {
       const results = await this.processor.reconcileMissingBooks(libraryIds);
       for (const result of results) {
+        if (result.type === 'book-restored' || result.type === 'book-moved' || result.type === 'book-transferred') {
+          this.scannerService.reconcileCoverSlotsAsync(result.bookIds);
+        }
         if (result.type === 'book-missing') {
-          this.gateway.emitBookMissing({ libraryId: result.libraryId, bookIds: result.bookIds });
+          this.scannerService.bufferBookMissingEvent(result.libraryId, result.bookIds);
           this.scannerService.bufferBooksUnavailableNotification(result.libraryId, result.bookIds);
         } else if (result.type === 'book-restored') {
           this.gateway.emitBookRestored({ libraryId: result.libraryId, bookIds: result.bookIds });
           this.scannerService.bufferBooksRestoredNotification(result.libraryId, result.bookIds);
         } else if (result.type === 'book-moved') {
           this.gateway.emitBookMoved({ libraryId: result.libraryId, bookIds: result.bookIds });
+        } else if (result.type === 'book-transferred') {
+          this.gateway.emitBookTransferred({ fromLibraryId: result.fromLibraryId, toLibraryId: result.toLibraryId, bookIds: result.bookIds });
         }
       }
       this.logger.log(
@@ -154,11 +168,11 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     }
   }
 
-  async startWatcher(libraryId: number, paths: string[]): Promise<void> {
+  async startWatcher(libraryId: number, paths: string[], polling = false): Promise<void> {
     const event = 'scanner.watcher.start';
     const startedAt = Date.now();
     this.logger.log(`[${event}] [start] libraryId=${libraryId} pathCount=${paths.length} - watcher start requested`);
-    const subs: AsyncSubscription[] = [];
+    const subs: FSWatcher[] = [];
     let currentPath: string | null = null;
     try {
       await this.stopWatcher(libraryId);
@@ -168,24 +182,41 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
         return;
       }
 
-      const { subscribe } = await import('@parcel/watcher');
-
       for (const path of paths) {
         currentPath = path;
-        const sub = await subscribe(path, (err, events) => {
-          if (err) {
+        const sub = watch(path, {
+          ignoreInitial: true,
+          ...(polling && { backend: 'polling' as const, pollingInterval: 5000, pollingBinaryInterval: 5000 }),
+        });
+        if (polling && !sub.options.backendCapabilities.polling) {
+          await sub.close();
+          this.logger.warn(
+            `[${event}] [end] libraryId=${libraryId} durationMs=${Date.now() - startedAt} - polling disabled by the watcher environment; use scheduled scans`,
+          );
+          return;
+        }
+        sub.on('all', (eventName, eventPath) => {
+          const normalizedType = normalizeWatchEvent(eventName);
+          if (!normalizedType) return;
+          this.schedule(normalizedType, eventPath, libraryId);
+        });
+        sub.on('error', (err) => {
+          const error = err instanceof Error ? err : new Error(String(err));
+          this.logger.warn(
+            `[${event}] [fail] libraryId=${libraryId} path="${sanitizeLogValue(path)}" errorClass=${error.name} error="${sanitizeLogValue(error.message)}" - watcher callback error`,
+          );
+        });
+        try {
+          await waitForWatcherReady(sub);
+        } catch (err) {
+          if (err instanceof Error) {
             this.logger.warn(
               `[${event}] [fail] libraryId=${libraryId} path="${sanitizeLogValue(path)}" errorClass=${err.name ?? 'Error'} error="${sanitizeLogValue(err.message)}" - watcher callback error`,
             );
-            return;
           }
-          for (const fsEvent of events) {
-            const normalizedType: EventType | null =
-              fsEvent.type === 'delete' ? 'delete' : fsEvent.type === 'create' || fsEvent.type === 'update' ? 'create' : null;
-            if (!normalizedType) continue;
-            this.schedule(normalizedType, fsEvent.path, libraryId);
-          }
-        });
+          await sub.close();
+          throw err;
+        }
         subs.push(sub);
       }
 
@@ -198,7 +229,7 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     } catch (err) {
       for (const sub of subs) {
         try {
-          await sub.unsubscribe();
+          await sub.close();
         } catch {
           // best-effort cleanup after a partial watcher startup
         }
@@ -213,18 +244,27 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     }
   }
 
+  /**
+   * Stops watching a library and releases its operating system handles.
+   *
+   * `close()` unwinds one handle per watched directory and blocks for seconds on a large library,
+   * so callers that only need the watcher to stop reacting to their own writes should use
+   * {@link pauseWatcher} instead.
+   */
   async stopWatcher(libraryId: number): Promise<void> {
     const event = 'scanner.watcher.stop';
     const startedAt = Date.now();
     this.logger.log(`[${event}] [start] libraryId=${libraryId} - watcher stop requested`);
     try {
       this.watchedLibraryPaths.delete(libraryId);
-      const existing = this.subscriptions.get(libraryId);
-      if (!existing) {
+      const paused = this.pausedWatchers.get(libraryId) ?? [];
+      this.pausedWatchers.delete(libraryId);
+      const existing = [...(this.subscriptions.get(libraryId) ?? []), ...paused];
+      if (existing.length === 0) {
         this.logger.log(`[${event}] [end] libraryId=${libraryId} durationMs=${Date.now() - startedAt} hadWatcher=false - watcher stop completed`);
         return;
       }
-      for (const sub of existing) await sub.unsubscribe();
+      for (const sub of existing) await sub.close();
       this.subscriptions.delete(libraryId);
       this.clearPendingTimersForLibrary(libraryId);
       this.pendingCrossLibraryReconcileLibraryIds.delete(libraryId);
@@ -242,6 +282,45 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
       );
       throw err;
     }
+  }
+
+  /**
+   * Makes a library's watcher stop delivering events without tearing it down, for callers that are
+   * about to move files themselves.
+   *
+   * Every event is gated on library membership in `subscriptions`: `schedule` returns immediately
+   * for a library that is absent, and a timer that is already pending is discarded when it fires.
+   * So removing the entry is what actually silences the watcher. Closing it as well would release
+   * one handle per watched directory, which measured 9.5s of blocking work across 944 directories
+   * on a real library, followed by a full re-walk to rebuild it.
+   *
+   * @returns whether a live watcher was paused, so the caller knows if it must resume one.
+   */
+  pauseWatcher(libraryId: number): boolean {
+    const event = 'scanner.watcher.pause';
+    const subs = this.subscriptions.get(libraryId);
+    if (!subs) return false;
+
+    this.subscriptions.delete(libraryId);
+    this.pausedWatchers.set(libraryId, subs);
+    this.clearPendingTimersForLibrary(libraryId);
+    this.clearLibraryFolderScanSuppressions(libraryId);
+
+    this.logger.log(`[${event}] [end] libraryId=${libraryId} watcherCount=${subs.length} - watcher paused`);
+    return true;
+  }
+
+  /** Re-arms a paused watcher. Anything that happened while it was paused is intentionally lost. */
+  resumeWatcher(libraryId: number): boolean {
+    const event = 'scanner.watcher.resume';
+    const paused = this.pausedWatchers.get(libraryId);
+    if (!paused) return false;
+
+    this.pausedWatchers.delete(libraryId);
+    this.subscriptions.set(libraryId, paused);
+
+    this.logger.log(`[${event}] [end] libraryId=${libraryId} watcherCount=${paused.length} - watcher resumed`);
+    return true;
   }
 
   private scheduleFolderScan(filePath: string, libraryId: number): void {
@@ -273,12 +352,12 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     }
   }
 
-  // Only reconcile missing books in other libraries instead of full rescan
-  private scheduleCrossLibraryReconcile(sourceLibraryId: number): void {
-    const otherLibraryIds = [...this.subscriptions.keys()].filter((id) => id !== sourceLibraryId);
-    if (otherLibraryIds.length === 0) return;
+  // Reconcile watched libraries instead of running a full rescan.
+  private scheduleCrossLibraryReconcile(): void {
+    const watchedLibraryIds = [...this.subscriptions.keys()];
+    if (watchedLibraryIds.length === 0) return;
 
-    for (const libraryId of otherLibraryIds) this.pendingCrossLibraryReconcileLibraryIds.add(libraryId);
+    for (const libraryId of watchedLibraryIds) this.pendingCrossLibraryReconcileLibraryIds.add(libraryId);
     if (this.pendingCrossLibraryReconcileTimer) clearTimeout(this.pendingCrossLibraryReconcileTimer);
 
     this.pendingCrossLibraryReconcileTimer = setTimeout(() => {
@@ -296,6 +375,8 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
               this.scannerService.bufferBooksRestoredNotification(result.libraryId, result.bookIds);
             } else if (result.type === 'book-moved') {
               this.gateway.emitBookMoved({ libraryId: result.libraryId, bookIds: result.bookIds });
+            } else if (result.type === 'book-transferred') {
+              this.gateway.emitBookTransferred({ fromLibraryId: result.fromLibraryId, toLibraryId: result.toLibraryId, bookIds: result.bookIds });
             }
           }
         })
@@ -352,9 +433,26 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     return false;
   }
 
+  // The candidate walk skips every hidden entry, so an event for one can never describe a book
+  // file. Reacting to them only produces spurious work, and the write path's own
+  // .bookorbit-write-* temp file would otherwise schedule a rescan of the very book being written.
+  private isHiddenLibraryPath(path: string, libraryId: number): boolean {
+    for (const root of this.watchedLibraryPaths.get(libraryId) ?? []) {
+      if (path === root) return false;
+      if (!path.startsWith(root + sep)) continue;
+      return path
+        .slice(root.length + 1)
+        .split(sep)
+        .some((segment) => segment.startsWith('.'));
+    }
+    return false;
+  }
+
   private schedule(type: EventType, path: string, libraryId: number): void {
     // Guard orphaned timers - ignore events for unwatched libraries
     if (!this.subscriptions.has(libraryId)) return;
+
+    if (this.isHiddenLibraryPath(path, libraryId)) return;
 
     // Dir-level coalescing - if there's already a pending folder scan
     // for this file's directory, don't schedule individual file processing
@@ -364,37 +462,46 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
 
     const existing = this.pendingTimers.get(path);
     if (existing) clearTimeout(existing.timer);
-    const timer = setTimeout(() => {
-      this.pendingTimers.delete(path);
-      this.process(type, path, libraryId).catch((err) =>
-        this.logger.error(
-          `[scanner.watcher.process_event] [fail] libraryId=${libraryId} type=${type} path="${sanitizeLogValue(path)}" errorClass=${err instanceof Error ? err.name : 'Error'} error="${sanitizeLogValue(err instanceof Error ? err.message : String(err))}" - file event processing failed`,
-        ),
-      );
-    }, DEBOUNCE_MS);
+    const timer = this.createPendingTimer(path);
     this.pendingTimers.set(path, { timer, type, libraryId });
   }
 
+  private createPendingTimer(path: string): ReturnType<typeof setTimeout> {
+    return setTimeout(() => {
+      const entry = this.pendingTimers.get(path);
+      if (!entry) return;
+      if (!this.subscriptions.has(entry.libraryId)) {
+        this.pendingTimers.delete(path);
+        return;
+      }
+      if (this.selfWriteRegistry.isSuppressed(path)) {
+        entry.timer = this.createPendingTimer(path);
+        return;
+      }
+
+      this.pendingTimers.delete(path);
+      this.process(entry.type, path, entry.libraryId).catch((err) =>
+        this.logger.error(
+          `[scanner.watcher.process_event] [fail] libraryId=${entry.libraryId} type=${entry.type} path="${sanitizeLogValue(path)}" errorClass=${err instanceof Error ? err.name : 'Error'} error="${sanitizeLogValue(err instanceof Error ? err.message : String(err))}" - file event processing failed`,
+        ),
+      );
+    }, DEBOUNCE_MS);
+  }
+
   private async process(type: EventType, path: string, libraryId: number): Promise<void> {
+    // A folder of another library nested inside this one is that library's to handle.
+    if (!(await this.scannerService.ownsPath(libraryId, path))) return;
     let result: FileEventResult;
     if (type === 'create') {
       result = await this.processor.handleCreate(path, libraryId);
-      if (result.type === 'noop') {
-        const pathStat = await stat(path).catch(() => null);
-        if (pathStat?.isDirectory()) {
-          // A created directory can be either one book folder or a grouping folder
-          // containing many books, so scan that subtree instead of one synthetic child.
+      if (result.type === 'scan-required') {
+        if (result.scope === 'directory') {
           this.suppressFolderScansForDir(path, libraryId);
           this.scannerService.scanBookDirectoryAsync(path, libraryId);
           return;
         }
-        // Only schedule a scan for unrecognized content-format files. Supplementary
-        // files (covers, metadata, .lit, etc.) don't need a full scan on creation.
-        const { role } = classifyFile(path);
-        if (role === 'content') {
-          if (this.isFolderScanSuppressed(path, libraryId) && this.scannerService.isScanRunning(libraryId)) return;
-          this.scheduleFolderScan(path, libraryId);
-        }
+        if (this.isFolderScanSuppressed(path, libraryId) && this.scannerService.isScanRunning(libraryId)) return;
+        this.scheduleFolderScan(path, libraryId);
         return;
       }
     } else {
@@ -404,18 +511,26 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
       }
     }
 
+    if (result.type === 'book-restored' || result.type === 'book-moved' || result.type === 'book-transferred') {
+      this.scannerService.reconcileCoverSlotsAsync(result.bookIds);
+    }
+
     if (result.type === 'book-missing') {
-      this.gateway.emitBookMissing({ libraryId: result.libraryId, bookIds: result.bookIds });
+      this.scannerService.bufferBookMissingEvent(result.libraryId, result.bookIds);
       this.scannerService.bufferBooksUnavailableNotification(result.libraryId, result.bookIds);
-      if (type === 'delete') this.scheduleCrossLibraryReconcile(result.libraryId);
+      if (type === 'delete') this.scheduleCrossLibraryReconcile();
     } else if (result.type === 'book-restored') {
       this.gateway.emitBookRestored({ libraryId: result.libraryId, bookIds: result.bookIds });
       this.scannerService.bufferBooksRestoredNotification(result.libraryId, result.bookIds);
     } else if (result.type === 'book-moved') {
       this.gateway.emitBookMoved({ libraryId: result.libraryId, bookIds: result.bookIds });
+      // The new path is already recorded, so the folder scan below cannot see the move regex rules read.
+      this.scannerService.refreshRegexMetadataAfterMoveAsync(result.bookIds, result.previousRelPaths);
       // A move updates the file's path and may consolidate virtual-sibling books.
       // Schedule a folder scan so upsertBook can drain any remaining siblings.
       if (type === 'create') this.scheduleFolderScan(path, libraryId);
+    } else if (result.type === 'book-transferred') {
+      this.gateway.emitBookTransferred({ fromLibraryId: result.fromLibraryId, toLibraryId: result.toLibraryId, bookIds: result.bookIds });
     }
   }
 }

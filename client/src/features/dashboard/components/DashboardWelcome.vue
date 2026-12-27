@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { BookOpen, Plus, Users } from 'lucide-vue-next'
+import { defineAsyncComponent, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { BookOpen, Plus, Users } from '@lucide/vue'
 import type { Library } from '@bookorbit/types'
-import LibraryCreatorModal from '@/features/library/components/LibraryCreatorModal.vue'
 import { useLibraryCreationRedirect } from '@/features/library/composables/useLibraryCreationRedirect'
+
+// Only opened to create a library, so it stays out of every page's first load.
+const LibraryCreatorModal = defineAsyncComponent(() => import('@/features/library/components/LibraryCreatorModal.vue'))
 
 defineProps<{ canCreate: boolean }>()
 
+const { t } = useI18n()
 const { handleLibraryCreated } = useLibraryCreationRedirect()
 const createOpen = ref(false)
 
@@ -41,20 +45,20 @@ async function handleSaved(library: Library) {
       <div class="relative flex flex-col items-center px-10 py-12 text-center">
         <!-- Icon -->
         <div class="mb-6 flex h-14 w-14 items-center justify-center rounded-lg border border-border bg-background shadow-sm">
-          <component :is="canCreate ? BookOpen : Users" :size="26" class="text-foreground/70" />
+          <component :is="canCreate ? BookOpen : Users" :size="26" class="text-foreground" />
         </div>
 
         <!-- Heading -->
         <h2 class="mb-2 text-lg font-bold tracking-tight text-foreground">
-          {{ canCreate ? 'Your library is empty' : 'No libraries yet' }}
+          {{ canCreate ? t('dashboard.welcome.emptyTitle') : t('dashboard.welcome.noLibrariesTitle') }}
         </h2>
 
         <!-- Description -->
         <p class="mb-8 max-w-xs text-sm leading-relaxed text-muted-foreground">
           <template v-if="canCreate">
-            Create a library to start organizing and reading your books. Point it to a folder and it will do the rest.
+            {{ t('dashboard.welcome.emptyDescription') }}
           </template>
-          <template v-else> Your administrator hasn't set up any libraries yet. Reach out to them to get started. </template>
+          <template v-else> {{ t('dashboard.welcome.noLibrariesDescription') }} </template>
         </p>
 
         <!-- CTA -->
@@ -64,7 +68,7 @@ async function handleSaved(library: Library) {
           @click="handleOpenCreate"
         >
           <Plus :size="15" />
-          Create your first library
+          {{ t('dashboard.welcome.createFirstLibrary') }}
         </button>
       </div>
     </div>

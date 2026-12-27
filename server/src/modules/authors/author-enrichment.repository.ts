@@ -1,38 +1,80 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { AuthorEnrichmentConditions, AuthorEnrichmentFailedItem, AuthorEnrichmentStatus } from '@bookorbit/types';
 import type { SQL } from 'drizzle-orm';
-import { and, asc, count, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, isNull, lte, max, min, ne, or, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import { DB } from '../../db';
 import * as schema from '../../db/schema';
 import { authorEnrichmentQueue, authors, bookAuthors } from '../../db/schema';
-import { AuthorEnrichmentReason } from './author-enrichment-reasons';
+import { microseconds } from '../jobs/job-keyset';
+import { AUTHOR_ENRICHMENT_REASONS, AuthorEnrichmentReason } from './author-enrichment-reasons';
 
 type Db = NodePgDatabase<typeof schema>;
+
+const DEFAULT_SCHEDULE_BATCH_SIZE = 1000;
 
 export const AUTHOR_ENRICHMENT_ACTIVE_STATUSES = ['queued', 'rate_limited'] as const;
 
 export type AuthorEnrichmentQueueRow = typeof authorEnrichmentQueue.$inferSelect;
 
+const UNFINISHED_STATUSES = ['queued', 'processing', 'rate_limited'];
+
+/** What the Jobs area shows of the queue. Timestamps are epoch microseconds. */
+export interface AuthorEnrichmentJobCounts {
+  /** Entries the session tracks: every reason but the silent `metadata_replace`. */
+  queued: number;
+  processing: number;
+  rateLimited: number;
+  /** When the oldest tracked unfinished entry was queued; null when there is none. */
+  queueSince: number | null;
+  /** Every failure, `metadata_replace` included, as retry and the settings page count them. */
+  failed: number;
+  failedAt: number | null;
+}
+
+export type AuthorEnrichmentEnqueueOptions = {
+  /** Enrich these authors without saved provider answers. Merged into rows already queued, never cleared by a later enqueue. */
+  ignoreCache?: boolean;
+};
+
 @Injectable()
 export class AuthorEnrichmentRepository {
   constructor(@Inject(DB) private readonly db: Db) {}
 
-  async upsertSchedule(authorIds: number[], reason: AuthorEnrichmentReason): Promise<number> {
+  async upsertSchedule(
+    authorIds: number[],
+    reason: AuthorEnrichmentReason,
+    options: AuthorEnrichmentEnqueueOptions = {},
+    batchSize = DEFAULT_SCHEDULE_BATCH_SIZE,
+  ): Promise<number> {
     const uniqueAuthorIds = [...new Set(authorIds)].filter((id) => Number.isInteger(id) && id > 0);
     if (uniqueAuthorIds.length === 0) return 0;
 
+    const resolvedBatchSize = resolveBatchSize(batchSize);
+    if (!resolvedBatchSize) return 0;
+
     const now = new Date();
+    let totalTouched = 0;
+    for (let offset = 0; offset < uniqueAuthorIds.length; offset += resolvedBatchSize) {
+      const batch = uniqueAuthorIds.slice(offset, offset + resolvedBatchSize);
+      totalTouched += await this.upsertScheduleBatch(batch, reason, now, options.ignoreCache === true);
+    }
+
+    return totalTouched;
+  }
+
+  private async upsertScheduleBatch(authorIds: number[], reason: AuthorEnrichmentReason, now: Date, ignoreCache: boolean): Promise<number> {
     const touched = await this.db
       .insert(authorEnrichmentQueue)
       .values(
-        uniqueAuthorIds.map((authorId) => ({
+        authorIds.map((authorId) => ({
           authorId,
           status: 'queued',
           reason,
           attemptCount: 0,
           nextAttemptAt: now,
+          ...(ignoreCache ? { ignoreCache: true } : {}),
         })),
       )
       .onConflictDoUpdate({
@@ -43,44 +85,119 @@ export class AuthorEnrichmentRepository {
           attemptCount: 0,
           nextAttemptAt: now,
           updatedAt: now,
+          ...(ignoreCache ? { ignoreCache: true } : {}),
         },
-        setWhere: sql`${authorEnrichmentQueue.status} <> 'processing'`,
+        setWhere: eq(authorEnrichmentQueue.status, 'failed'),
       })
       .returning({ authorId: authorEnrichmentQueue.authorId });
+
+    // Rows still waiting are left as they are by the upsert above; they only gain the flag.
+    if (ignoreCache) {
+      await this.db
+        .update(authorEnrichmentQueue)
+        .set({ ignoreCache: true, updatedAt: now })
+        .where(and(inArray(authorEnrichmentQueue.authorId, authorIds), eq(authorEnrichmentQueue.ignoreCache, false)));
+    }
 
     return touched.length;
   }
 
-  async enqueueAllLinkedAuthors(reason: AuthorEnrichmentReason): Promise<number> {
-    const rows = await this.db.selectDistinct({ authorId: bookAuthors.authorId }).from(bookAuthors);
-    const authorIds = rows.map((row) => row.authorId);
-    return this.upsertSchedule(authorIds, reason);
+  async enqueueAllLinkedAuthors(
+    reason: AuthorEnrichmentReason,
+    options: AuthorEnrichmentEnqueueOptions = {},
+    batchSize = DEFAULT_SCHEDULE_BATCH_SIZE,
+  ): Promise<number> {
+    const resolvedBatchSize = resolveBatchSize(batchSize);
+    if (!resolvedBatchSize) return 0;
+
+    let cursorAuthorId = 0;
+    let totalQueued = 0;
+
+    for (;;) {
+      const rows = await this.db
+        .selectDistinct({ authorId: bookAuthors.authorId })
+        .from(bookAuthors)
+        .where(sql`${bookAuthors.authorId} > ${cursorAuthorId}`)
+        .orderBy(asc(bookAuthors.authorId))
+        .limit(resolvedBatchSize);
+
+      if (rows.length === 0) break;
+
+      totalQueued += await this.upsertSchedule(
+        rows.map((row) => row.authorId),
+        reason,
+        options,
+        resolvedBatchSize,
+      );
+      cursorAuthorId = rows[rows.length - 1]!.authorId;
+    }
+
+    return totalQueued;
   }
 
-  async filterEligibleAuthorIds(authorIds: number[], conditions: AuthorEnrichmentConditions): Promise<number[]> {
+  async filterEligibleAuthorIds(
+    authorIds: number[],
+    conditions: AuthorEnrichmentConditions,
+    batchSize = DEFAULT_SCHEDULE_BATCH_SIZE,
+  ): Promise<number[]> {
     if (authorIds.length === 0) return [];
 
     const eligibility = this.buildEligibilityPredicate(conditions);
     if (!eligibility) return [];
 
-    const rows = await this.db
-      .select({ id: authors.id })
-      .from(authors)
-      .where(and(inArray(authors.id, authorIds), eligibility));
+    const resolvedBatchSize = resolveBatchSize(batchSize);
+    if (!resolvedBatchSize) return [];
 
-    return rows.map((r) => r.id);
+    const eligibleIds: number[] = [];
+    const uniqueAuthorIds = [...new Set(authorIds)].filter((id) => Number.isInteger(id) && id > 0);
+    for (let offset = 0; offset < uniqueAuthorIds.length; offset += resolvedBatchSize) {
+      const batch = uniqueAuthorIds.slice(offset, offset + resolvedBatchSize);
+      const rows = await this.db
+        .select({ id: authors.id })
+        .from(authors)
+        .where(and(inArray(authors.id, batch), eligibility));
+      eligibleIds.push(...rows.map((r) => r.id));
+    }
+
+    return eligibleIds;
   }
 
-  async enqueueEligibleLinkedAuthors(reason: AuthorEnrichmentReason, conditions: AuthorEnrichmentConditions): Promise<number> {
+  async enqueueEligibleLinkedAuthors(
+    reason: AuthorEnrichmentReason,
+    conditions: AuthorEnrichmentConditions,
+    options: AuthorEnrichmentEnqueueOptions = {},
+    batchSize = DEFAULT_SCHEDULE_BATCH_SIZE,
+  ): Promise<number> {
     const eligibility = this.buildEligibilityPredicate(conditions);
     if (!eligibility) return 0;
-    const rows = await this.db
-      .selectDistinct({ authorId: bookAuthors.authorId })
-      .from(bookAuthors)
-      .innerJoin(authors, eq(authors.id, bookAuthors.authorId))
-      .where(eligibility);
-    const eligibleIds = rows.map((row) => row.authorId);
-    return this.upsertSchedule(eligibleIds, reason);
+
+    const resolvedBatchSize = resolveBatchSize(batchSize);
+    if (!resolvedBatchSize) return 0;
+
+    let cursorAuthorId = 0;
+    let totalQueued = 0;
+
+    for (;;) {
+      const rows = await this.db
+        .selectDistinct({ authorId: bookAuthors.authorId })
+        .from(bookAuthors)
+        .innerJoin(authors, eq(authors.id, bookAuthors.authorId))
+        .where(and(eligibility, sql`${bookAuthors.authorId} > ${cursorAuthorId}`))
+        .orderBy(asc(bookAuthors.authorId))
+        .limit(resolvedBatchSize);
+
+      if (rows.length === 0) break;
+
+      totalQueued += await this.upsertSchedule(
+        rows.map((row) => row.authorId),
+        reason,
+        options,
+        resolvedBatchSize,
+      );
+      cursorAuthorId = rows[rows.length - 1]!.authorId;
+    }
+
+    return totalQueued;
   }
 
   async countEligibleLinkedAuthors(conditions: AuthorEnrichmentConditions): Promise<number> {
@@ -106,11 +223,47 @@ export class AuthorEnrichmentRepository {
     return rows.map((r) => ({ ...r.queue, authorName: r.authorName }));
   }
 
+  /**
+   * Counts only, for the Jobs area. The `reason` filter has no index of its own: even a full
+   * backfill queue counts in milliseconds on a sequential scan, and failures use the status index.
+   */
+  async countForJobs(): Promise<AuthorEnrichmentJobCounts> {
+    const [unfinished, failed] = await Promise.all([
+      this.db
+        .select({ status: authorEnrichmentQueue.status, cnt: count(), since: microseconds(min(authorEnrichmentQueue.createdAt)) })
+        .from(authorEnrichmentQueue)
+        .where(
+          and(
+            inArray(authorEnrichmentQueue.status, UNFINISHED_STATUSES),
+            ne(authorEnrichmentQueue.reason, AUTHOR_ENRICHMENT_REASONS.METADATA_REPLACE),
+          ),
+        )
+        .groupBy(authorEnrichmentQueue.status),
+      this.db
+        .select({ cnt: count(), latest: microseconds(max(authorEnrichmentQueue.updatedAt)) })
+        .from(authorEnrichmentQueue)
+        .where(eq(authorEnrichmentQueue.status, 'failed')),
+    ]);
+    const counts: AuthorEnrichmentJobCounts = { queued: 0, processing: 0, rateLimited: 0, queueSince: null, failed: 0, failedAt: null };
+    for (const row of unfinished) {
+      const value = Number(row.cnt);
+      if (row.status === 'queued') counts.queued = value;
+      else if (row.status === 'processing') counts.processing = value;
+      else if (row.status === 'rate_limited') counts.rateLimited = value;
+      else continue;
+      if (row.since !== null && (counts.queueSince === null || row.since < counts.queueSince)) counts.queueSince = row.since;
+    }
+    counts.failed = Number(failed[0]?.cnt ?? 0);
+    counts.failedAt = counts.failed > 0 ? (failed[0]?.latest ?? null) : null;
+    return counts;
+  }
+
   async getStatusSummary(): Promise<AuthorEnrichmentStatus> {
     const rows = await this.db
       .select({
         status: authorEnrichmentQueue.status,
         cnt: count(),
+        latestUpdatedAt: max(authorEnrichmentQueue.updatedAt),
       })
       .from(authorEnrichmentQueue)
       .groupBy(authorEnrichmentQueue.status);
@@ -120,6 +273,7 @@ export class AuthorEnrichmentRepository {
       processing: 0,
       rateLimited: 0,
       failed: 0,
+      latestFailureAt: null,
       done: 0,
       total: 0,
     };
@@ -129,7 +283,10 @@ export class AuthorEnrichmentRepository {
       if (row.status === 'queued') summary.queued = value;
       else if (row.status === 'processing') summary.processing = value;
       else if (row.status === 'rate_limited') summary.rateLimited = value;
-      else if (row.status === 'failed') summary.failed = value;
+      else if (row.status === 'failed') {
+        summary.failed = value;
+        summary.latestFailureAt = row.latestUpdatedAt?.toISOString() ?? null;
+      }
     }
 
     summary.total = summary.queued + summary.processing + summary.rateLimited + summary.failed;
@@ -286,4 +443,10 @@ function isUniqueViolation(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const code = Reflect.get(error, 'code');
   return code === '23505';
+}
+
+function resolveBatchSize(batchSize: number): number | null {
+  const resolved = Math.floor(batchSize);
+  if (!Number.isFinite(resolved) || resolved <= 0) return null;
+  return resolved;
 }

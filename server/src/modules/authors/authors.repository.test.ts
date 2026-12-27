@@ -14,6 +14,7 @@ vi.mock('drizzle-orm', () => ({
   sql: Object.assign(
     vi.fn((strings: TemplateStringsArray, ...values: unknown[]) => ({ op: 'sql', text: strings.join(''), values })),
     {
+      join: vi.fn((chunks: unknown[], separator: unknown) => ({ op: 'sql.join', chunks, separator })),
       raw: vi.fn((value: string) => ({ op: 'sql.raw', value })),
     },
   ),
@@ -84,6 +85,7 @@ function makeDb() {
       update: vi.fn().mockReturnValue(updateBuilder),
       insert: vi.fn().mockReturnValue(insertBuilder),
       delete: vi.fn().mockReturnValue(deleteBuilder),
+      execute: vi.fn().mockResolvedValue({ rowCount: 0, rows: [] }),
       transaction: vi.fn().mockResolvedValue(undefined),
     },
     selectBuilder,
@@ -131,6 +133,8 @@ describe('AuthorsRepository', () => {
     await expect(repo.findVisibleAuthorIds([], [1])).resolves.toEqual([]);
     await expect(repo.findVisibleAuthorIds([1], [])).resolves.toEqual([]);
     await expect(repo.countDistinctBooks([])).resolves.toBe(0);
+    await expect(repo.countAuthors({ libraryIds: [] })).resolves.toBe(0);
+    await expect(repo.findBookIdsByAuthorIds([])).resolves.toEqual([]);
     await expect(repo.findRelatedLibraryIds([])).resolves.toEqual([]);
     await expect(repo.mergeAuthors(1, [])).resolves.toBeUndefined();
     await expect(repo.deleteAuthors([])).resolves.toBeUndefined();
@@ -142,10 +146,14 @@ describe('AuthorsRepository', () => {
 
   it('maps distinct ids for visibility and related-library lookup queries', async () => {
     const { db, selectDistinctBuilder } = makeDb();
-    selectDistinctBuilder.where.mockResolvedValueOnce([{ id: 5 }, { id: 8 }]).mockResolvedValueOnce([{ libraryId: 11 }, { libraryId: 12 }]);
+    selectDistinctBuilder.where
+      .mockResolvedValueOnce([{ id: 5 }, { id: 8 }])
+      .mockResolvedValueOnce([{ bookId: 21 }, { bookId: 34 }])
+      .mockResolvedValueOnce([{ libraryId: 11 }, { libraryId: 12 }]);
     const repo = new AuthorsRepository(db as never);
 
     await expect(repo.findVisibleAuthorIds([5, 8], [100])).resolves.toEqual([5, 8]);
+    await expect(repo.findBookIdsByAuthorIds([1, 2])).resolves.toEqual([21, 34]);
     await expect(repo.findRelatedLibraryIds([1, 2])).resolves.toEqual([11, 12]);
   });
 
@@ -155,6 +163,14 @@ describe('AuthorsRepository', () => {
     const repo = new AuthorsRepository(db as never);
 
     await expect(repo.countDistinctBooks([1, 2])).resolves.toBe(4);
+  });
+
+  it('countAuthors returns the distinct author total for the accessible libraries', async () => {
+    const { db, selectBuilder } = makeDb();
+    selectBuilder.where.mockResolvedValueOnce([{ total: '1234' }]);
+    const repo = new AuthorsRepository(db as never);
+
+    await expect(repo.countAuthors({ libraryIds: [1, 2] })).resolves.toBe(1234);
   });
 
   it('findByIdForEnrichment returns null when no row is found', async () => {
@@ -168,6 +184,7 @@ describe('AuthorsRepository', () => {
   it('findPage maps rows and total for standard count branch', async () => {
     const { db, selectBuilder } = makeDb();
     selectBuilder.where.mockReturnValueOnce(selectBuilder).mockResolvedValueOnce([{ total: '3' }]);
+    selectBuilder.groupBy.mockReturnValueOnce(selectBuilder).mockResolvedValueOnce([{ authorId: 1, workCount: 1 }]);
     selectBuilder.offset.mockResolvedValueOnce([
       {
         id: 1,
@@ -198,6 +215,7 @@ describe('AuthorsRepository', () => {
           sortName: 'A',
           description: null,
           bookCount: 2,
+          workCount: 1,
           lastAddedAt: new Date('2026-01-01T00:00:00Z'),
         },
       ],
@@ -207,6 +225,30 @@ describe('AuthorsRepository', () => {
     });
   });
 
+  it('uses containment rather than trigram expansion for multi-word searches', async () => {
+    const { db, selectBuilder } = makeDb();
+    selectBuilder.where.mockReturnValueOnce(selectBuilder).mockResolvedValueOnce([{ total: '0' }]);
+    selectBuilder.offset.mockResolvedValueOnce([]);
+    vi.mocked(sql).mockClear();
+    const repo = new AuthorsRepository(db as never);
+
+    await repo.findPage({
+      page: 0,
+      size: 20,
+      sort: 'relevance',
+      order: 'desc',
+      libraryIds: [1],
+      q: 'The Wax Child',
+    });
+
+    const sqlText = vi
+      .mocked(sql)
+      .mock.calls.map(([strings]) => strings.join(''))
+      .join(' ');
+    expect(sqlText).toContain(' ILIKE ');
+    expect(sqlText).not.toContain(' % ');
+  });
+
   it('findPage uses grouped subquery count when minBookCount is provided', async () => {
     const { db, selectBuilder } = makeDb();
     selectBuilder.from
@@ -214,6 +256,10 @@ describe('AuthorsRepository', () => {
       .mockReturnValueOnce(selectBuilder)
       .mockResolvedValueOnce([{ total: '2' }]);
     selectBuilder.where.mockReturnValue(selectBuilder);
+    selectBuilder.groupBy
+      .mockReturnValueOnce(selectBuilder)
+      .mockReturnValueOnce(selectBuilder)
+      .mockResolvedValueOnce([{ authorId: 1, workCount: 1 }]);
     selectBuilder.offset.mockResolvedValueOnce([{ id: 1 }]);
     const repo = new AuthorsRepository(db as never);
 
@@ -227,7 +273,7 @@ describe('AuthorsRepository', () => {
         minBookCount: 3,
       }),
     ).resolves.toEqual({
-      items: [{ id: 1 }],
+      items: [{ id: 1, workCount: 1 }],
       total: 2,
       page: 1,
       size: 10,
@@ -350,6 +396,7 @@ describe('AuthorsRepository', () => {
       select: vi.fn().mockReturnValue(txSelectBuilder),
       insert: vi.fn().mockReturnValue(txInsertBuilder),
       delete: vi.fn().mockReturnValue(txDeleteBuilder),
+      execute: vi.fn().mockResolvedValue({ rowCount: 0, rows: [] }),
     };
     const db = {
       transaction: vi.fn(async (handler: (client: typeof tx) => Promise<void>) => handler(tx)),
@@ -377,6 +424,7 @@ describe('AuthorsRepository', () => {
       select: vi.fn().mockReturnValue(txSelectBuilder),
       insert: vi.fn(),
       delete: vi.fn().mockReturnValue(txDeleteBuilder),
+      execute: vi.fn().mockResolvedValue({ rowCount: 0, rows: [] }),
     };
     const db = {
       transaction: vi.fn(async (handler: (client: typeof tx) => Promise<void>) => handler(tx)),
@@ -390,12 +438,20 @@ describe('AuthorsRepository', () => {
   });
 
   it('deleteAuthors removes joins and authors inside one transaction', async () => {
+    const txSelectBuilder = {
+      from: vi.fn(),
+      where: vi.fn(),
+    };
+    txSelectBuilder.from.mockReturnValue(txSelectBuilder);
+    txSelectBuilder.where.mockResolvedValue([{ bookId: 10 }]);
     const txDeleteBuilder = {
       where: vi.fn(),
     };
     txDeleteBuilder.where.mockResolvedValue(undefined);
     const tx = {
+      select: vi.fn().mockReturnValue(txSelectBuilder),
       delete: vi.fn().mockReturnValue(txDeleteBuilder),
+      execute: vi.fn().mockResolvedValue({ rowCount: 0, rows: [] }),
     };
     const db = {
       transaction: vi.fn(async (handler: (client: typeof tx) => Promise<void>) => handler(tx)),
@@ -405,5 +461,6 @@ describe('AuthorsRepository', () => {
     await repo.deleteAuthors([5, 6]);
 
     expect(tx.delete).toHaveBeenCalledTimes(2);
+    expect(tx.execute).toHaveBeenCalledTimes(1);
   });
 });

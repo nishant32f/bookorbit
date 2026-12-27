@@ -2,7 +2,6 @@ import {
   BadRequestException,
   Body,
   Controller,
-  DefaultValuePipe,
   Delete,
   Get,
   HttpCode,
@@ -16,12 +15,14 @@ import {
 } from '@nestjs/common';
 
 import { AuditAction, AuditResource } from '@bookorbit/types';
-import type { BookQuery } from '@bookorbit/types';
+import type { BookQuery, JumpBucketsQuery } from '@bookorbit/types';
+import { KeyReadSafe } from '../../common/decorators/api-key-policy.decorator';
 import { MAX_OFFSET_ROWS, isOffsetWithinLimit } from '../../common/constants/pagination.constants';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import type { RequestUser } from '../../common/types/request-user';
-import { BookQueryPipe } from '../book/pipes/book-query.pipe';
+import { OptionalIntQueryPipe } from '../../common/pipes/optional-int-query.pipe';
+import { BookQueryPipe, JumpBucketsQueryPipe } from '../book/pipes/book-query.pipe';
 import { CollectionBooksDto } from './dto/collection-books.dto';
 import { CreateCollectionDto } from './dto/create-collection.dto';
 import { ReorderCollectionsDto } from './dto/reorder-collections.dto';
@@ -33,6 +34,12 @@ const PAGE_QUERY_INVALID_MESSAGE = 'page must be greater than or equal to 0';
 const PAGE_WINDOW_INVALID_MESSAGE = `pagination window is too deep; page * size must be <= ${MAX_OFFSET_ROWS}`;
 const SIZE_QUERY_INVALID_MESSAGE = 'size must be between 1 and 100';
 const MAX_PAGE_SIZE = 100;
+
+function describeSelection(action: 'Added' | 'Removed', body: { bookIds?: number[]; query?: unknown }, collectionId: string | undefined): string {
+  if (body.query) return `${action} all matching books ${action === 'Added' ? 'to' : 'from'} collection #${collectionId}`;
+  const count = body.bookIds?.length ?? 0;
+  return `${action} ${count} book${count !== 1 ? 's' : ''} ${action === 'Added' ? 'to' : 'from'} collection #${collectionId}`;
+}
 
 @Controller('collections')
 export class CollectionController {
@@ -73,6 +80,11 @@ export class CollectionController {
     if (!bookIdsStr) return this.collectionService.findAll(user);
     const bookIds = this.parseBookIdsQuery(bookIdsStr);
     return this.collectionService.findAll(user, bookIds);
+  }
+
+  @Post('membership')
+  findAllWithMembership(@Body() dto: CollectionBooksDto, @CurrentUser() user: RequestUser) {
+    return this.collectionService.findAllWithSelectionMembership(dto, user);
   }
 
   @Get(':id')
@@ -126,8 +138,7 @@ export class CollectionController {
     resource: AuditResource.Collection,
     getResourceId: (req) => parseInt(req.params['id'] as string, 10),
     description: (req) => {
-      const count = (req.body as { bookIds?: number[] })?.bookIds?.length ?? 0;
-      return `Added ${count} book${count !== 1 ? 's' : ''} to collection #${req.params['id']}`;
+      return describeSelection('Added', req.body as { bookIds?: number[]; query?: unknown }, req.params['id'] as string | undefined);
     },
   })
   addBooks(@Param('id', ParseIntPipe) id: number, @Body() dto: CollectionBooksDto, @CurrentUser() user: RequestUser) {
@@ -140,8 +151,7 @@ export class CollectionController {
     resource: AuditResource.Collection,
     getResourceId: (req) => parseInt(req.params['id'] as string, 10),
     description: (req) => {
-      const count = (req.body as { bookIds?: number[] })?.bookIds?.length ?? 0;
-      return `Removed ${count} book${count !== 1 ? 's' : ''} from collection #${req.params['id']}`;
+      return describeSelection('Removed', req.body as { bookIds?: number[]; query?: unknown }, req.params['id'] as string | undefined);
     },
   })
   removeBooks(@Param('id', ParseIntPipe) id: number, @Body() dto: CollectionBooksDto, @CurrentUser() user: RequestUser) {
@@ -152,8 +162,8 @@ export class CollectionController {
   getBooks(
     @Param('id', ParseIntPipe) id: number,
     @CurrentUser() user: RequestUser,
-    @Query('page', new DefaultValuePipe(0), ParseIntPipe) page: number,
-    @Query('size', new DefaultValuePipe(50), ParseIntPipe) size: number,
+    @Query('page', new OptionalIntQueryPipe(0)) page: number,
+    @Query('size', new OptionalIntQueryPipe(50)) size: number,
     @Query('collapseSeries', new ParseBoolPipe({ optional: true })) collapseSeries?: boolean,
     @Query('q') q?: string,
   ) {
@@ -163,7 +173,14 @@ export class CollectionController {
   }
 
   @Post(':id/books/query')
+  @KeyReadSafe()
   queryBooks(@Param('id', ParseIntPipe) id: number, @Body(BookQueryPipe) query: BookQuery, @CurrentUser() user: RequestUser) {
     return this.collectionService.queryBooks(id, user, query);
+  }
+
+  @Post(':id/books/jump-buckets')
+  @KeyReadSafe()
+  queryJumpBuckets(@Param('id', ParseIntPipe) id: number, @Body(JumpBucketsQueryPipe) query: JumpBucketsQuery, @CurrentUser() user: RequestUser) {
+    return this.collectionService.queryJumpBuckets(id, user, query);
   }
 }

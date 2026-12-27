@@ -1,18 +1,42 @@
 import { api } from '@/lib/api'
-import type { AuthorsPage, AuthorDetail, AuthorMetadataCandidate, AuthorMetadataProviderKey, BooksPage, MergeAuthorsResult } from '@bookorbit/types'
+import type {
+  AuthorsPage,
+  AuthorBooksPage,
+  AuthorDetail,
+  AuthorMetadataCandidate,
+  AuthorMetadataProviderKey,
+  AuthorMetadataSearchCandidateEvent,
+  JumpBucketsResponse,
+  MergeAuthorsResult,
+  MetadataCacheRequestPolicy,
+  MetadataCandidateCacheInfo,
+} from '@bookorbit/types'
+import {
+  METADATA_CACHE_REFRESH,
+  splitCandidateCache,
+  withIgnoreCache,
+  type IgnoreCacheOptions,
+  type WithMetadataCacheUsage,
+} from '@/features/metadata-cache/lib/metadata-cache'
 import type { AuthorBookSort, AuthorListSort, SortDirection } from '../types/author'
+import type { AuthorFactsPayload } from '../lib/author-facts'
 
 export const MAX_AUTHOR_IMAGE_BYTES = 20 * 1024 * 1024
 
-type ListAuthorsParams = {
+export type AuthorFilterParams = {
   q?: string
+  libraryId?: number | null
+  hasPhoto?: boolean | null
+  hasSortName?: boolean | null
+  addedWithinDays?: number | null
+  minBookCount?: number | null
+}
+
+type ListAuthorsParams = AuthorFilterParams & {
   page: number
   size: number
   sort: AuthorListSort
   order: SortDirection
-  libraryId?: number | null
-  hasPhoto?: boolean | null
-  minBookCount?: number | null
 }
 
 type ListAuthorBooksParams = {
@@ -21,12 +45,33 @@ type ListAuthorBooksParams = {
   sort: AuthorBookSort
   order: SortDirection
   libraryId?: number | null
+  collapseSeries?: boolean
+  /** Folds linked editions into one card. Servers without editions support reject it. */
+  collapseLinked?: boolean
 }
 
-export type UpdateAuthorPayload = {
+export type UpdateAuthorPayload = AuthorFactsPayload & {
   name?: string
   sortName?: string | null
   description?: string | null
+}
+
+export type AuthorMetadataMatchPayload = {
+  provider: AuthorMetadataProviderKey
+  providerId: string
+}
+
+export const AUTHOR_METADATA_PROVIDER_UNAVAILABLE = 'AUTHOR_METADATA_PROVIDER_UNAVAILABLE'
+
+export class AuthorMetadataMatchError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly errorCode?: string,
+  ) {
+    super(message)
+    this.name = 'AuthorMetadataMatchError'
+  }
 }
 
 export type MergeAuthorsPayload = {
@@ -43,7 +88,11 @@ type AuthorMetadataSearchParams = {
   region?: string
   limit?: number
   providers?: AuthorMetadataProviderKey[]
+  /** `refresh` skips saved answers and asks every provider live. */
+  cache?: MetadataCacheRequestPolicy
 }
+
+export type AuthorMetadataRefreshResult = WithMetadataCacheUsage<AuthorDetail>
 
 export type BulkAuthorMetadataRefreshEvent = {
   authorId: number
@@ -84,18 +133,40 @@ function toQuery(params: Record<string, string | number | (string | number)[] | 
 
 export async function fetchAuthors(params: ListAuthorsParams): Promise<AuthorsPage> {
   const query = toQuery({
-    q: params.q,
     page: params.page,
     size: params.size,
     sort: params.sort,
     order: params.order,
-    libraryId: params.libraryId ?? undefined,
-    hasPhoto: params.hasPhoto != null ? String(params.hasPhoto) : undefined,
-    minBookCount: params.minBookCount ?? undefined,
+    ...authorFilterQuery(params),
   })
 
   const res = await api(`/api/v1/authors${query}`)
   if (!res.ok) throw new Error('Failed to load authors')
+  return res.json()
+}
+
+function authorFilterQuery(params: AuthorFilterParams) {
+  return {
+    q: params.q,
+    libraryId: params.libraryId ?? undefined,
+    hasPhoto: params.hasPhoto != null ? String(params.hasPhoto) : undefined,
+    hasSortName: params.hasSortName != null ? String(params.hasSortName) : undefined,
+    addedWithinDays: params.addedWithinDays ?? undefined,
+    minBookCount: params.minBookCount ?? undefined,
+  }
+}
+
+/**
+ * A-Z buckets for the jump rail, under the same filters as the list. Server-computed
+ * so the rail covers the whole result set rather than the pages already scrolled to.
+ */
+export async function fetchAuthorJumpBuckets(
+  params: AuthorFilterParams & { sort: 'name' | 'sortName'; order: SortDirection },
+): Promise<JumpBucketsResponse> {
+  const query = toQuery({ sort: params.sort, order: params.order, ...authorFilterQuery(params) })
+
+  const res = await api(`/api/v1/authors/jump-buckets${query}`)
+  if (!res.ok) throw new Error('Failed to load author jump buckets')
   return res.json()
 }
 
@@ -106,13 +177,15 @@ export async function fetchAuthor(id: number): Promise<AuthorDetail | null> {
   return res.json()
 }
 
-export async function fetchAuthorBooks(authorId: number, params: ListAuthorBooksParams): Promise<BooksPage> {
+export async function fetchAuthorBooks(authorId: number, params: ListAuthorBooksParams): Promise<AuthorBooksPage> {
   const query = toQuery({
     page: params.page,
     size: params.size,
     sort: params.sort,
     order: params.order,
     libraryId: params.libraryId ?? undefined,
+    collapseSeries: params.collapseSeries ? 'true' : undefined,
+    collapseLinked: params.collapseLinked ? 'true' : undefined,
   })
 
   const res = await api(`/api/v1/authors/${authorId}/books${query}`)
@@ -182,30 +255,31 @@ export async function deleteAuthors(payload: DeleteAuthorsPayload): Promise<{ de
   return res.json()
 }
 
-export async function fetchAuthorMetadataCandidates(params: AuthorMetadataSearchParams): Promise<AuthorMetadataCandidate[]> {
-  const query = toQuery({
+function authorMetadataSearchQuery(params: AuthorMetadataSearchParams): string {
+  return toQuery({
     q: params.q,
     region: params.region ?? undefined,
     limit: params.limit ?? undefined,
     providers: params.providers ?? undefined,
+    cache: params.cache === METADATA_CACHE_REFRESH ? METADATA_CACHE_REFRESH : undefined,
   })
+}
+
+export async function fetchAuthorMetadataCandidates(params: AuthorMetadataSearchParams): Promise<AuthorMetadataSearchCandidateEvent[]> {
+  const query = authorMetadataSearchQuery(params)
 
   const res = await api(`/api/v1/authors/metadata/search${query}`)
   if (!res.ok) throw new Error('Failed to load author metadata')
   return res.json()
 }
 
+/** Streams candidates; the cache marker is handed over beside each candidate, never on it. */
 export async function streamAuthorMetadataCandidates(
   params: AuthorMetadataSearchParams,
-  onCandidate: (candidate: AuthorMetadataCandidate) => void,
+  onCandidate: (candidate: AuthorMetadataCandidate, cache: MetadataCandidateCacheInfo | null) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const query = toQuery({
-    q: params.q,
-    region: params.region ?? undefined,
-    limit: params.limit ?? undefined,
-    providers: params.providers ?? undefined,
-  })
+  const query = authorMetadataSearchQuery(params)
 
   const res = await api(`/api/v1/authors/metadata/stream${query}`, { signal })
   if (!res.ok || !res.body) throw new Error('Failed to stream author metadata')
@@ -226,7 +300,8 @@ export async function streamAuthorMetadataCandidates(
       const line = event.split('\n').find((entry) => entry.startsWith('data:'))
       if (!line) continue
       try {
-        onCandidate(JSON.parse(line.slice(5).trim()) as AuthorMetadataCandidate)
+        const { candidate, cache } = splitCandidateCache(JSON.parse(line.slice(5).trim()) as AuthorMetadataSearchCandidateEvent)
+        onCandidate(candidate, cache)
       } catch {
         // Ignore malformed SSE payloads
       }
@@ -234,62 +309,65 @@ export async function streamAuthorMetadataCandidates(
   }
 }
 
-export async function bulkRefreshAuthorsMetadata(
-  authorIds: number[],
-  onProgress?: (event: BulkAuthorMetadataRefreshEvent) => void,
-): Promise<BulkAuthorMetadataRefreshResult> {
-  if (authorIds.length === 0) {
-    return { processed: 0, failed: 0, updated: 0 }
-  }
+/** What a bulk author refresh streams: one event per author, then the summary. */
+export type BulkAuthorMetadataRefreshStreamEvent =
+  (BulkAuthorMetadataRefreshEvent & { done?: false }) | (BulkAuthorMetadataRefreshResult & { done: true })
 
-  const res = await api('/api/v1/authors/bulk-refresh-metadata', {
+/**
+ * Starts refreshing several authors as a bulk run on the server. The response streams one
+ * `BulkAuthorMetadataRefreshStreamEvent` per author and then the summary, and names the run in its
+ * `X-Bulk-Run-Id` header. Aborting `signal` only stops reading: the run goes on.
+ */
+export function startBulkAuthorsMetadataRefresh(authorIds: number[], options: IgnoreCacheOptions = {}, signal?: AbortSignal): Promise<Response> {
+  return api('/api/v1/authors/bulk-refresh-metadata', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ authorIds }),
+    body: JSON.stringify(withIgnoreCache({ authorIds }, options)),
+    signal,
   })
-  if (!res.ok || !res.body) throw new Error('Failed to refresh author metadata')
-
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let summary: BulkAuthorMetadataRefreshResult = { processed: 0, failed: 0, updated: 0 }
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-
-    for (const line of decoder.decode(value, { stream: true }).split('\n')) {
-      if (!line.startsWith('data: ')) continue
-      try {
-        const payload = JSON.parse(line.slice(6)) as
-          | (BulkAuthorMetadataRefreshEvent & { done?: false })
-          | (BulkAuthorMetadataRefreshResult & { done: true })
-
-        if ('done' in payload && payload.done) {
-          summary = {
-            processed: payload.processed,
-            failed: payload.failed,
-            updated: payload.updated,
-          }
-          continue
-        }
-
-        onProgress?.({
-          authorId: payload.authorId,
-          updated: payload.updated,
-          imageUpdated: payload.imageUpdated,
-          imageUrl: payload.imageUrl,
-          error: payload.error,
-        })
-      } catch {
-        // Ignore malformed SSE payloads
-      }
-    }
-  }
-
-  return summary
 }
 
-export async function refreshAuthorMetadata(authorId: number): Promise<AuthorDetail> {
+/** One provider's person by id; null when the id matches nobody. The cache marker comes back beside it. */
+export async function lookupAuthorMetadata(
+  reference: AuthorMetadataMatchPayload,
+  options: { cache?: MetadataCacheRequestPolicy; signal?: AbortSignal } = {},
+): Promise<{ candidate: AuthorMetadataCandidate; cache: MetadataCandidateCacheInfo | null } | null> {
+  const query = toQuery({
+    provider: reference.provider,
+    id: reference.providerId,
+    region: 'us',
+    cache: options.cache === METADATA_CACHE_REFRESH ? METADATA_CACHE_REFRESH : undefined,
+  })
+  const res = await api(`/api/v1/authors/metadata/lookup${query}`, { signal: options.signal })
+  if (!res.ok) {
+    const body: { errorCode?: string } | null = await res.json().catch(() => null)
+    throw new AuthorMetadataMatchError(res.status, 'Failed to look up author metadata', body?.errorCode)
+  }
+  const text = await res.text()
+  if (!text) return null
+  const event = JSON.parse(text) as AuthorMetadataSearchCandidateEvent | null
+  return event ? splitCandidateCache(event) : null
+}
+
+/** Replaces the author's metadata with one provider's person and keeps refreshes on that id. */
+export async function pinAuthorMetadataMatch(authorId: number, payload: AuthorMetadataMatchPayload): Promise<AuthorMetadataRefreshResult> {
+  const res = await api(`/api/v1/authors/${authorId}/metadata-match`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new AuthorMetadataMatchError(res.status, 'Failed to use this author')
+  return res.json()
+}
+
+export async function unpinAuthorMetadataMatch(authorId: number): Promise<AuthorDetail> {
+  const res = await api(`/api/v1/authors/${authorId}/metadata-match`, { method: 'DELETE' })
+  if (!res.ok) throw new AuthorMetadataMatchError(res.status, 'Failed to unpin the author match')
+  return res.json()
+}
+
+/** Always live; `metadataCache` lists providers that failed and were answered from saved results instead. */
+export async function refreshAuthorMetadata(authorId: number): Promise<AuthorMetadataRefreshResult> {
   const res = await api(`/api/v1/authors/${authorId}/enrichment/refresh`, {
     method: 'POST',
   })

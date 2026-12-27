@@ -8,13 +8,15 @@ import { and, eq } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { DEFAULT_FORMAT_PRIORITY, type Permission } from '@bookorbit/types';
 
+import { GlobalExceptionFilter } from '../../../src/common/filters/http-exception.filter';
 import { AppModule } from '../../../src/app.module';
 import { DB } from '../../../src/db';
 import * as schema from '../../../src/db/schema';
 import { MetadataService } from '../../../src/modules/metadata/metadata.service';
 import { BookDockWatcherService } from '../../../src/modules/book-dock/book-dock-watcher.service';
 import { seedLibrary, waitForScanCompletion } from '../app-harness';
-import { createOpdsFixtureRoot, type OpdsFixtureRoot, writeFixtureFile } from './opds-fixture-builder';
+import { createSlotCoverArtifacts, type SlotCoverArtifactOptions } from '../slot-cover-artifacts';
+import { createOpdsFixtureRoot, type OpdsFixtureRoot } from './opds-fixture-builder';
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -85,6 +87,7 @@ export async function createOpdsE2EContext(): Promise<OpdsE2EContext> {
 
   const app = moduleFixture.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
   app.setGlobalPrefix('api/v1');
+  app.useGlobalFilters(new GlobalExceptionFilter());
   await app.register(fastifyCookie as never);
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
@@ -193,26 +196,8 @@ export async function locateBookByAbsolutePath(ctx: OpdsE2EContext, absolutePath
   return row;
 }
 
-export async function createBookCoverArtifacts(
-  ctx: OpdsE2EContext,
-  bookId: number,
-  options: {
-    coverExtension?: 'jpg' | 'png';
-    coverContent?: Buffer;
-    thumbnailContent?: Buffer;
-  } = {},
-): Promise<void> {
-  const coverExtension = options.coverExtension ?? 'jpg';
-  const coverContent = options.coverContent ?? Buffer.from(`cover-${bookId}`, 'utf8');
-  const thumbnailContent = options.thumbnailContent ?? Buffer.from(`thumbnail-${bookId}`, 'utf8');
-
-  await writeFixtureFile(ctx.fixture.booksPath, `covers/${bookId}/cover.${coverExtension}`, coverContent);
-  await writeFixtureFile(ctx.fixture.booksPath, `covers/${bookId}/thumbnail.jpg`, thumbnailContent);
-
-  await ctx.db
-    .insert(schema.bookMetadata)
-    .values({ bookId, coverSource: 'custom' })
-    .onConflictDoUpdate({ target: schema.bookMetadata.bookId, set: { coverSource: 'custom' } });
+export async function createBookCoverArtifacts(ctx: OpdsE2EContext, bookId: number, options: SlotCoverArtifactOptions = {}): Promise<void> {
+  await createSlotCoverArtifacts(ctx, bookId, options);
 }
 
 export async function createUserAndLogin(
@@ -322,12 +307,18 @@ export async function createOpdsUserCredential(
 
 function makeMetadataNoopMock(): Pick<
   MetadataService,
-  'extractAndSave' | 'refreshCoverForBook' | 'extractAudioFileDuration' | 'aggregateAudioDuration' | 'extractAudioChaptersAndNarrators'
+  | 'extractAndSave'
+  | 'refreshCoverForBook'
+  | 'extractAudioFileDuration'
+  | 'measureAudioFile'
+  | 'aggregateAudioDuration'
+  | 'extractAudioChaptersAndNarrators'
 > {
   return {
     extractAndSave: () => Promise.resolve(undefined),
     refreshCoverForBook: () => Promise.resolve(false),
     extractAudioFileDuration: () => Promise.resolve(undefined),
+    measureAudioFile: () => Promise.resolve(null),
     aggregateAudioDuration: () => Promise.resolve(undefined),
     extractAudioChaptersAndNarrators: () => Promise.resolve(undefined),
   };

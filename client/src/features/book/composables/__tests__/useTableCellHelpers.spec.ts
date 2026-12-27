@@ -20,11 +20,13 @@ function makeBook(overrides: Partial<BookCard> = {}): BookCard {
   return {
     id: 1,
     status: 'present',
+    coverAspectRatio: '2/3',
     title: 'Test Book',
     authors: ['Author One'],
     seriesName: null,
     seriesIndex: null,
     files: [],
+    publishedDate: null,
     publishedYear: null,
     language: null,
     genres: [],
@@ -33,6 +35,7 @@ function makeBook(overrides: Partial<BookCard> = {}): BookCard {
     readStatus: null,
     addedAt: '2025-01-01T00:00:00.000Z',
     updatedAt: null,
+    coverVersion: 'legacy:2025-01-01T00:00:00.000Z',
     metadataScore: null,
     hasCover: false,
     hasMetadataLocks: false,
@@ -42,6 +45,7 @@ function makeBook(overrides: Partial<BookCard> = {}): BookCard {
     pageCount: null,
     isbn13: null,
     narrators: [],
+    customMetadata: [],
     tags: [],
     ...overrides,
   }
@@ -130,6 +134,16 @@ describe('useTableCellHelpers', () => {
       expect(helpers.isCellReadOnly(book, { id: 'title', isEditable: true })).toBe(true)
     })
 
+    it('locks metadata columns on rows whose library the user can only read, but keeps personal reading state editable', () => {
+      const canEdit = vi.fn<(book: BookCard) => boolean>((book) => book.libraryId === 1)
+      helpers = useTableCellHelpers(locks, () => false, undefined, canEdit)
+
+      expect(helpers.isCellReadOnly(makeBook({ libraryId: 2 }), { id: 'title', isEditable: true })).toBe(true)
+      expect(helpers.isCellReadOnly(makeBook({ libraryId: 2 }), { id: 'readStatus', isEditable: true })).toBe(false)
+      expect(helpers.isCellReadOnly(makeBook({ libraryId: 2 }), { id: 'rating', isEditable: true })).toBe(false)
+      expect(helpers.isCellReadOnly(makeBook({ libraryId: 1 }), { id: 'title', isEditable: true })).toBe(false)
+    })
+
     it('returns true when isReadOnly global flag is set', () => {
       isReadOnly = true
       const book = makeBook()
@@ -139,6 +153,30 @@ describe('useTableCellHelpers', () => {
     it('returns false for editable, unlocked, non-readonly cell', () => {
       const book = makeBook({ files: [] })
       expect(helpers.isCellReadOnly(book, { id: 'title', isEditable: true })).toBe(false)
+    })
+
+    it('returns true for a custom column when book has no customMetadata entry (field not enabled)', () => {
+      const book = makeBook({ customMetadata: [] })
+      expect(helpers.isCellReadOnly(book, { id: 'custom:42', isEditable: true })).toBe(true)
+    })
+
+    it('returns false for a custom column when book has a matching entry (field is enabled)', () => {
+      const book = makeBook({
+        customMetadata: [{ fieldId: 42, key: 'award', label: 'Award', type: 'text', displayOrder: 0, value: null }],
+      })
+      expect(helpers.isCellReadOnly(book, { id: 'custom:42', isEditable: true })).toBe(false)
+    })
+
+    it('returns false for a custom column when the book has a non-null value for the field', () => {
+      const book = makeBook({
+        customMetadata: [{ fieldId: 42, key: 'award', label: 'Award', type: 'text', displayOrder: 0, value: 'Winner' }],
+      })
+      expect(helpers.isCellReadOnly(book, { id: 'custom:42', isEditable: true })).toBe(false)
+    })
+
+    it('returns true for a custom column with an invalid field ID format', () => {
+      const book = makeBook({ customMetadata: [] })
+      expect(helpers.isCellReadOnly(book, { id: 'custom:notanumber', isEditable: true })).toBe(true)
     })
   })
 
@@ -204,5 +242,62 @@ describe('useTableCellHelpers', () => {
       expect(bg).toContain('var(--primary)')
       expect(bg).toContain('oklch')
     })
+  })
+})
+
+describe('useTableCellHelpers with custom columnMapGetter', () => {
+  it('getCellValue uses the custom map when provided', () => {
+    const customAccessor = vi.fn<(book: BookCard) => unknown>(() => 'custom-value')
+    const customMap = new Map([
+      [
+        'custom:42',
+        {
+          id: 'custom:42',
+          header: 'My Field',
+          cellType: 'text' as const,
+          isEditable: true,
+          sortField: null,
+          defaultWidth: 160,
+          minWidth: 80,
+          defaultVisible: false,
+          pinned: null,
+          accessor: customAccessor,
+        },
+      ],
+    ])
+
+    const helpers = useTableCellHelpers(
+      makeMockLocks(),
+      () => false,
+      () => customMap as never,
+    )
+    const book = makeBook()
+    expect(helpers.getCellValue(book, 'custom:42')).toBe('custom-value')
+    expect(customAccessor).toHaveBeenCalledWith(book)
+  })
+
+  it('getCellValue falls back to static map when no getter provided', () => {
+    const helpers = useTableCellHelpers(makeMockLocks(), () => false)
+    const book = makeBook({ title: 'Dune' })
+    expect(helpers.getCellValue(book, 'title')).toBe('Dune')
+  })
+
+  it('getCellValue returns null for a custom column not in the custom map', () => {
+    const customMap = new Map()
+    const helpers = useTableCellHelpers(
+      makeMockLocks(),
+      () => false,
+      () => customMap as never,
+    )
+    const book = makeBook()
+    expect(helpers.getCellValue(book, 'custom:99')).toBeNull()
+  })
+
+  it('isCellLocked always returns false for custom columns (no lockField)', () => {
+    const helpers = useTableCellHelpers(
+      makeMockLocks({ isLocked: vi.fn<(bookId: number, field: BookMetadataLockField) => boolean>(() => true) }),
+      () => false,
+    )
+    expect(helpers.isCellLocked(makeBook(), 'custom:42')).toBe(false)
   })
 })

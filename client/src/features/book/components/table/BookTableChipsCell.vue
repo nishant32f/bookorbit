@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import ChipInput from '@/components/ui/ChipInput.vue'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -19,6 +20,8 @@ const emit = defineEmits<{
   cancel: []
   navigate: [direction: 'next' | 'prev']
 }>()
+
+const { t } = useI18n()
 
 const defaultSearchFn = () => Promise.resolve([])
 
@@ -74,7 +77,7 @@ function handleChipAction(chip: string) {
         <div
           data-cell-activator="true"
           class="flex min-h-[28px] flex-wrap items-center gap-1 px-1 py-0.5"
-          :class="isReadOnly ? '' : 'cursor-pointer rounded hover:bg-primary/5'"
+          :class="isReadOnly ? '' : 'cursor-pointer rounded-xs hover:bg-primary/5'"
           :role="isReadOnly ? undefined : 'button'"
           :tabindex="isReadOnly ? -1 : 0"
         >
@@ -102,7 +105,7 @@ function handleChipAction(chip: string) {
             </template>
             <span v-if="value.length > 2" class="text-xs text-muted-foreground"> +{{ value.length - 2 }} </span>
           </template>
-          <span v-else class="text-xs text-muted-foreground/40">-</span>
+          <span v-else class="text-xs text-muted-foreground">-</span>
         </div>
       </PopoverTrigger>
       <PopoverContent
@@ -113,7 +116,7 @@ function handleChipAction(chip: string) {
         :style="{ minWidth: 'max(240px, var(--reka-popover-trigger-width))', maxWidth: 'min(400px, 90vw)' }"
         @keydown="handleKeydown"
       >
-        <ChipInput v-model="draft" :search-fn="searchFn ?? defaultSearchFn" placeholder="Add..." />
+        <ChipInput v-model="draft" :search-fn="searchFn ?? defaultSearchFn" :placeholder="t('book.table.chips.addPlaceholder')" />
       </PopoverContent>
     </Popover>
   </div>

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { ref } from 'vue'
-import type { BookCard, SeriesBooksPage } from '@bookorbit/types'
+import { nextTick, ref } from 'vue'
+import type { BookCard, SeriesBooksPage, SeriesDetail } from '@bookorbit/types'
 
 vi.mock('../api/series', () => ({
   fetchSeriesBooks: vi.fn<typeof import('../api/series').fetchSeriesBooks>(),
@@ -36,7 +36,7 @@ describe('useSeriesDetail', () => {
       total: 1,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'Dune', bookCount: 6, readCount: 2, authors: ['Frank Herbert'], possibleGaps: [3] },
+      seriesInfo: { id: 42, name: 'Dune', bookCount: 6, readCount: 2, authors: ['Frank Herbert'], possibleGaps: [3], expectedBookCount: null },
     })
 
     const { seriesInfo, items, total, load } = useSeriesDetail(seriesId)
@@ -106,7 +106,7 @@ describe('useSeriesDetail', () => {
       total: 1,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'Stale', bookCount: 1, readCount: 0, authors: [], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'Stale', bookCount: 1, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
     })
     await pendingLoad
 
@@ -122,14 +122,14 @@ describe('useSeriesDetail', () => {
         total: 2,
         page: 0,
         size: 50,
-        seriesInfo: { id: 42, name: 'Test', bookCount: 2, readCount: 0, authors: [], possibleGaps: [] },
+        seriesInfo: { id: 42, name: 'Test', bookCount: 2, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
       })
       .mockResolvedValueOnce({
         items: [{ id: 2 } as BookCard],
         total: 2,
         page: 1,
         size: 50,
-        seriesInfo: { id: 42, name: 'Test', bookCount: 2, readCount: 0, authors: [], possibleGaps: [] },
+        seriesInfo: { id: 42, name: 'Test', bookCount: 2, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
       })
 
     const { items, load } = useSeriesDetail(seriesId)
@@ -153,7 +153,7 @@ describe('useSeriesDetail', () => {
       total: 0,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'Found', bookCount: 0, readCount: 0, authors: [], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'Found', bookCount: 0, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
     })
 
     await load(true)
@@ -167,7 +167,7 @@ describe('useSeriesDetail', () => {
       total: 5,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'Test', bookCount: 5, readCount: 2, authors: ['Author'], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'Test', bookCount: 5, readCount: 2, authors: ['Author'], possibleGaps: [], expectedBookCount: null },
     })
 
     const { seriesInfo, total, load } = useSeriesDetail(seriesId)
@@ -192,7 +192,7 @@ describe('useSeriesDetail', () => {
       total: 0,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'New', bookCount: 0, readCount: 0, authors: [], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'New', bookCount: 0, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
     })
     await pendingLoad
   })
@@ -204,7 +204,7 @@ describe('useSeriesDetail', () => {
       total: 5,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'Test', bookCount: 5, readCount: 2, authors: ['Author'], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'Test', bookCount: 5, readCount: 2, authors: ['Author'], possibleGaps: [], expectedBookCount: null },
     })
 
     const { seriesInfo, total, load } = useSeriesDetail(seriesId)
@@ -229,7 +229,7 @@ describe('useSeriesDetail', () => {
       total: 0,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'New', bookCount: 0, readCount: 0, authors: [], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'New', bookCount: 0, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
     })
     await pendingLoad
   })
@@ -241,7 +241,7 @@ describe('useSeriesDetail', () => {
       total: 0,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'Test', bookCount: 0, readCount: 0, authors: [], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'Test', bookCount: 0, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
     })
 
     const { sort, order, libraryId, load } = useSeriesDetail(seriesId)
@@ -257,6 +257,85 @@ describe('useSeriesDetail', () => {
       sort: 'title',
       order: 'desc',
       libraryId: 3,
+      collapseLinked: true,
+      unit: null,
+    })
+  })
+
+  describe('kind tabs', () => {
+    function page(seriesInfo: Partial<SeriesDetail> = {}): SeriesBooksPage {
+      return {
+        items: [],
+        total: 0,
+        page: 0,
+        size: 50,
+        seriesInfo: { id: 42, name: 'Harbor', bookCount: 30, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null, ...seriesInfo },
+      }
+    }
+
+    it('sends the chosen kind', async () => {
+      mockFetchSeriesBooks.mockResolvedValue(page({ unitCounts: { volume: 10, chapter: 20, issue: 0 } }))
+      const { unit, load } = useSeriesDetail(ref(42))
+
+      unit.value = 'chapter'
+      await load(true)
+
+      expect(mockFetchSeriesBooks).toHaveBeenLastCalledWith(42, expect.objectContaining({ page: 0, unit: 'chapter' }))
+    })
+
+    it('offers the tabs only while the series holds both kinds', async () => {
+      mockFetchSeriesBooks.mockResolvedValueOnce(page({ unitCounts: { volume: 10, chapter: 0, issue: 16 } }))
+      const { hasUnitTabs, unitCounts, load } = useSeriesDetail(ref(42))
+
+      await load(true)
+      expect(hasUnitTabs.value).toBe(true)
+      expect(unitCounts.value).toEqual({ volume: 10, chapter: 0, issue: 16 })
+
+      mockFetchSeriesBooks.mockResolvedValueOnce(page({ unitCounts: { volume: 10, chapter: 0, issue: 0 } }))
+      await load(true)
+      expect(hasUnitTabs.value).toBe(false)
+    })
+
+    it('hides the tabs for a server that sends no unit counts', async () => {
+      mockFetchSeriesBooks.mockResolvedValueOnce(page())
+      const { hasUnitTabs, load } = useSeriesDetail(ref(42))
+
+      await load(true)
+
+      expect(hasUnitTabs.value).toBe(false)
+    })
+
+    it('drops the filter once the series no longer holds both kinds', async () => {
+      mockFetchSeriesBooks.mockResolvedValueOnce(page({ unitCounts: { volume: 10, chapter: 0, issue: 0 } }))
+      const { unit, load } = useSeriesDetail(ref(42))
+
+      unit.value = 'chapter'
+      await load(true)
+      await nextTick()
+
+      expect(unit.value).toBeNull()
+    })
+
+    it('keeps the filter while both kinds remain', async () => {
+      mockFetchSeriesBooks.mockResolvedValueOnce(page({ unitCounts: { volume: 10, chapter: 20, issue: 0 } }))
+      const { unit, load } = useSeriesDetail(ref(42))
+
+      unit.value = 'volume'
+      await load(true)
+      await nextTick()
+
+      expect(unit.value).toBe('volume')
+    })
+
+    it('goes back to every book when the series changes', async () => {
+      const seriesId = ref(42)
+      const { unit } = useSeriesDetail(seriesId)
+
+      unit.value = 'chapter'
+      seriesId.value = 43
+      await nextTick()
+
+      expect(unit.value).toBeNull()
     })
   })
 
@@ -288,7 +367,7 @@ describe('useSeriesDetail', () => {
       total: 1,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'Fresh', bookCount: 1, readCount: 0, authors: [], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'Fresh', bookCount: 1, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
     })
     await resetLoad
 
@@ -297,7 +376,7 @@ describe('useSeriesDetail', () => {
       total: 1,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'Stale', bookCount: 999, readCount: 0, authors: [], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'Stale', bookCount: 999, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
     })
     await firstLoad
 
@@ -333,7 +412,7 @@ describe('useSeriesDetail', () => {
       total: 1,
       page: 0,
       size: 50,
-      seriesInfo: { id: 42, name: 'OK', bookCount: 1, readCount: 0, authors: [], possibleGaps: [] },
+      seriesInfo: { id: 42, name: 'OK', bookCount: 1, readCount: 0, authors: [], possibleGaps: [], expectedBookCount: null },
     })
     await resetLoad
     await firstLoad

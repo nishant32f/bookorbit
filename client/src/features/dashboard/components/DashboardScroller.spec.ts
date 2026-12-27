@@ -1,16 +1,40 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
-import { ref, type Ref } from 'vue'
-import type { BookCard, ScrollerType } from '@bookorbit/types'
+import { mount, RouterLinkStub } from '@vue/test-utils'
+import { nextTick, ref, type Ref } from 'vue'
+import type { BookCard, DashboardIssueStack, ScrollerType } from '@bookorbit/types'
 
 type DashboardScrollerState = {
   books: Ref<BookCard[]>
+  stacks: Ref<ReadonlyMap<number, DashboardIssueStack>>
   loading: Ref<boolean>
   error: Ref<boolean>
   refresh: () => Promise<void>
 }
 
 type UseDashboardScrollerMock = (type: ScrollerType, limit?: number, smartScopeId?: number) => DashboardScrollerState
+
+// `sm` is true at or above the Tailwind sm breakpoint, so a false value is the
+// compact viewport where the row count gets capped. A real ref keeps the mock
+// reactive, so crossing the breakpoint after mount is exercised too.
+const breakpoint = vi.hoisted(() => ({ sm: null as null | Ref<boolean> }))
+vi.mock('@vueuse/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@vueuse/core')>()
+  const { ref: createRef } = await import('vue')
+  breakpoint.sm = createRef(true)
+  return {
+    ...actual,
+    useBreakpoints: () => ({ sm: breakpoint.sm }),
+    useResizeObserver: (_targets: unknown, callback: () => void) => {
+      resize.measure = callback
+    },
+  }
+})
+
+const resize = vi.hoisted(() => ({ measure: () => {} }))
+
+function setCompactViewport(compact: boolean) {
+  if (breakpoint.sm) breakpoint.sm.value = !compact
+}
 
 const deleteMocks = vi.hoisted(() => ({
   promptDelete: vi.fn<(id: number) => void>(),
@@ -21,10 +45,10 @@ const deleteMocks = vi.hoisted(() => ({
 vi.mock('@/features/book/components/BookCoverCard.vue', () => ({
   default: {
     name: 'BookCoverCard',
-    props: ['book', 'coverAspectRatio'],
+    props: ['book', 'coverAspectRatio', 'mediaKind', 'quiet'],
     emits: ['action'],
     template: `
-      <div class="book-card" :data-aspect="coverAspectRatio">
+      <div class="book-card" :data-aspect="coverAspectRatio" :data-media-kind="mediaKind || ''" :data-quiet="String(quiet !== undefined)">
         <span>{{ book.title }}</span>
         <button class="quick-action" @click="$emit('action', 'quick-view')" />
         <button class="collection-action" @click="$emit('action', 'add-to-collection')" />
@@ -44,9 +68,9 @@ vi.mock('@/features/book/components/BookQuickView.vue', () => ({
 vi.mock('@/features/collection/components/AddToCollectionSheet.vue', () => ({
   default: {
     name: 'AddToCollectionSheet',
-    props: ['open', 'bookIds'],
+    props: ['open', 'selectionPayload'],
     emits: ['update:open'],
-    template: '<div class="collection-sheet" :data-open="String(open)" :data-book-ids="bookIds.join(\',\')" />',
+    template: '<div class="collection-sheet" :data-open="String(open)" :data-book-ids="(selectionPayload.bookIds || []).join(\',\')" />',
   },
 }))
 vi.mock('@/features/book/components/DeleteBookDialog.vue', () => ({
@@ -77,15 +101,17 @@ import { useDashboardScroller } from '../composables/useDashboardScroller'
 
 const mockUseDashboardScroller = vi.mocked(useDashboardScroller)
 
-function makeBook(id: number, format: string): BookCard {
+function makeBook(id: number, format: string, coverAspectRatio: BookCard['coverAspectRatio'] = '2/3'): BookCard {
   return {
     id,
     status: 'present',
+    coverAspectRatio,
     title: `Book ${id}`,
     authors: [],
     seriesName: null,
     seriesIndex: null,
-    files: [{ id, format, role: 'content', sizeBytes: 123 }],
+    files: [{ id, format, role: 'primary', sizeBytes: 123 }],
+    publishedDate: null,
     publishedYear: null,
     language: null,
     genres: [],
@@ -94,6 +120,7 @@ function makeBook(id: number, format: string): BookCard {
     readStatus: null,
     addedAt: '2026-01-01T00:00:00.000Z',
     updatedAt: null,
+    coverVersion: 'legacy:2026-01-01T00:00:00.000Z',
     metadataScore: null,
     hasCover: false,
     hasMetadataLocks: false,
@@ -103,25 +130,35 @@ function makeBook(id: number, format: string): BookCard {
     pageCount: null,
     isbn13: null,
     narrators: [],
+    customMetadata: [],
     tags: [],
   }
 }
 
 function mountScroller({
   type,
+  smartScopeId,
+  stacks = new Map(),
   books = [],
   loading = false,
   error = false,
+  rows,
+  limit,
   refresh = vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
 }: {
   type: ScrollerType
+  smartScopeId?: number
+  stacks?: ReadonlyMap<number, DashboardIssueStack>
   books?: BookCard[]
   loading?: boolean
   error?: boolean
+  rows?: number
+  limit?: number
   refresh?: () => Promise<void>
 }) {
   mockUseDashboardScroller.mockReturnValue({
     books: ref(books),
+    stacks: ref(stacks),
     loading: ref(loading),
     error: ref(error),
     refresh,
@@ -131,13 +168,22 @@ function mountScroller({
     props: {
       type,
       title: 'Shelf',
+      ...(rows === undefined ? {} : { rows }),
+      ...(limit === undefined ? {} : { limit }),
+      ...(smartScopeId === undefined ? {} : { smartScopeId }),
     },
+    global: { stubs: { RouterLink: RouterLinkStub } },
   })
+}
+
+function bandTitles(wrapper: ReturnType<typeof mountScroller>): string[][] {
+  return wrapper.findAll('[data-testid="shelf-band"]').map((band) => band.findAll('.book-card').map((card) => card.text()))
 }
 
 describe('DashboardScroller', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    setCompactViewport(false)
   })
 
   it.each([
@@ -147,7 +193,7 @@ describe('DashboardScroller', () => {
     const wrapper = mountScroller({ type })
 
     expect(wrapper.text()).toContain(copy)
-    expect(mockUseDashboardScroller).toHaveBeenCalledWith(type, undefined, undefined)
+    expect(mockUseDashboardScroller).toHaveBeenCalledWith(type, 20, undefined)
   })
 
   it.each([
@@ -179,14 +225,106 @@ describe('DashboardScroller', () => {
     expect(refresh).toHaveBeenCalledTimes(1)
   })
 
-  it('renders book cards with count and cover shape based on audio format', () => {
-    const wrapper = mountScroller({ type: 'continue-listening', books: [makeBook(1, 'm4b'), makeBook(2, 'epub')] })
+  it('draws a dual-format book as an audiobook on the continue-listening shelf', () => {
+    const book = makeBook(1, 'epub', '2/3')
+    book.files.push({ id: 2, format: 'm4b', role: 'content', sizeBytes: 456 })
 
-    const cards = wrapper.findAll('.book-card')
-    expect(wrapper.text()).toContain('2')
-    expect(cards).toHaveLength(2)
-    expect(cards[0]?.attributes('data-aspect')).toBe('1/1')
-    expect(cards[1]?.attributes('data-aspect')).toBe('2/3')
+    const wrapper = mountScroller({ type: 'continue-listening', books: [book] })
+
+    const card = wrapper.get('.book-card')
+    expect(card.attributes('data-media-kind')).toBe('audiobook')
+    expect(card.attributes('data-aspect')).toBe('1/1')
+  })
+
+  it('gives a read-along book the square frame of the listening shelf, so the row keeps one height', () => {
+    const book = makeBook(1, 'epub', '2/3')
+    book.files[0]!.mediaOverlay = { available: true, durationSeconds: 3600 }
+
+    const wrapper = mountScroller({ type: 'continue-listening', books: [book] })
+
+    const card = wrapper.get('.book-card')
+    expect(card.attributes('data-media-kind')).toBe('audiobook')
+    expect(card.attributes('data-aspect')).toBe('1/1')
+  })
+
+  it('keeps a mixed ebook and audiobook portrait outside the listening shelf', () => {
+    const mixedBook = makeBook(1, 'epub', '2/3')
+    mixedBook.files.push({ id: 2, format: 'm4b', role: 'content', sizeBytes: 456 })
+
+    const wrapper = mountScroller({ type: 'want-to-read', books: [mixedBook] })
+
+    expect(wrapper.get('.book-card').attributes()).toMatchObject({ 'data-aspect': '2/3', 'data-media-kind': '' })
+  })
+
+  it('renders a single band when no row count is configured', () => {
+    const wrapper = mountScroller({ type: 'recently-added', books: [makeBook(1, 'epub'), makeBook(2, 'epub'), makeBook(3, 'epub')] })
+
+    expect(bandTitles(wrapper)).toEqual([['Book 1', 'Book 2', 'Book 3']])
+  })
+
+  it('fills bands left to right so reading order survives extra rows', () => {
+    const books = Array.from({ length: 6 }, (_, index) => makeBook(index + 1, 'epub'))
+
+    const wrapper = mountScroller({ type: 'continue-reading', books, rows: 3 })
+
+    expect(bandTitles(wrapper)).toEqual([
+      ['Book 1', 'Book 2'],
+      ['Book 3', 'Book 4'],
+      ['Book 5', 'Book 6'],
+    ])
+  })
+
+  it('caps a three-row shelf at two bands below the sm breakpoint', () => {
+    setCompactViewport(true)
+    const books = Array.from({ length: 6 }, (_, index) => makeBook(index + 1, 'epub'))
+
+    const wrapper = mountScroller({ type: 'continue-reading', books, rows: 3 })
+
+    expect(bandTitles(wrapper)).toEqual([
+      ['Book 1', 'Book 2', 'Book 3'],
+      ['Book 4', 'Book 5', 'Book 6'],
+    ])
+  })
+
+  it('re-flows its bands when the viewport crosses the sm breakpoint', async () => {
+    const books = Array.from({ length: 6 }, (_, index) => makeBook(index + 1, 'epub'))
+    const wrapper = mountScroller({ type: 'continue-reading', books, rows: 3 })
+
+    expect(bandTitles(wrapper)).toHaveLength(3)
+
+    setCompactViewport(true)
+    await nextTick()
+
+    expect(bandTitles(wrapper)).toEqual([
+      ['Book 1', 'Book 2', 'Book 3'],
+      ['Book 4', 'Book 5', 'Book 6'],
+    ])
+  })
+
+  it('requests more books as rows are added', () => {
+    mountScroller({ type: 'recently-added', rows: 2, limit: 20 })
+
+    expect(mockUseDashboardScroller).toHaveBeenCalledWith('recently-added', 40, undefined)
+  })
+
+  it('never requests more books than the server accepts', () => {
+    mountScroller({ type: 'recently-added', rows: 3, limit: 20 })
+
+    expect(mockUseDashboardScroller).toHaveBeenCalledWith('recently-added', 50, undefined)
+  })
+
+  it('requests only what a capped mobile shelf can render', () => {
+    setCompactViewport(true)
+
+    mountScroller({ type: 'recently-added', rows: 3, limit: 20 })
+
+    expect(mockUseDashboardScroller).toHaveBeenCalledWith('recently-added', 40, undefined)
+  })
+
+  it('scales loading skeletons with the row count', () => {
+    const wrapper = mountScroller({ type: 'recently-added', rows: 2, loading: true })
+
+    expect(wrapper.findAll('.animate-pulse')).toHaveLength(16)
   })
 
   it('opens related book actions from card events', async () => {
@@ -201,6 +339,70 @@ describe('DashboardScroller', () => {
     expect(wrapper.find('.collection-sheet').attributes('data-book-ids')).toBe('42')
 
     await wrapper.find('.delete-action').trigger('click')
-    expect(deleteMocks.promptDelete).toHaveBeenCalledWith(42)
+    expect(deleteMocks.promptDelete).toHaveBeenCalledWith(42, expect.objectContaining({ id: 42 }))
+  })
+  it('leaves the covers of a shelf without their badges', () => {
+    const wrapper = mountScroller({ type: 'random', books: [makeBook(1, 'epub')] })
+
+    expect(wrapper.get('.book-card').attributes('data-quiet')).toBe('true')
+  })
+
+  it('draws issues that arrived together as one stack, linked to their magazine', () => {
+    const wrapper = mountScroller({
+      type: 'recently-added',
+      books: [makeBook(1, 'pdf'), makeBook(2, 'epub')],
+      stacks: new Map([[1, { bookId: 1, seriesId: 9, name: 'Wallpaper', count: 6 }]]),
+    })
+
+    expect(wrapper.findAll('.book-card')).toHaveLength(1)
+    const stack = wrapper.getComponent(RouterLinkStub)
+    expect(stack.props('to')).toEqual({ name: 'magazine-detail', params: { seriesId: 9 } })
+    expect(stack.text()).toContain('Wallpaper')
+    expect(stack.text()).toContain('6 new issues')
+  })
+
+  describe('See all', () => {
+    const books = Array.from({ length: 6 }, (_, index) => makeBook(index + 1, 'epub'))
+
+    async function measure(wrapper: ReturnType<typeof mountScroller>, scrollWidth: number) {
+      const scroller = wrapper.get('[data-testid="shelf-band"]').element.parentElement!.parentElement!
+      Object.defineProperty(scroller, 'scrollWidth', { value: scrollWidth, configurable: true })
+      Object.defineProperty(scroller, 'clientWidth', { value: 500, configurable: true })
+      resize.measure()
+      await nextTick()
+    }
+
+    function seeAll(wrapper: ReturnType<typeof mountScroller>) {
+      return wrapper.findAll('button').find((button) => ['See all', 'Show less'].includes(button.text()))
+    }
+
+    it('is offered only when some covers are out of view', async () => {
+      const wrapper = mountScroller({ type: 'recently-added', books })
+      await measure(wrapper, 500)
+      expect(seeAll(wrapper)).toBeUndefined()
+
+      await measure(wrapper, 900)
+      expect(seeAll(wrapper)?.attributes('aria-expanded')).toBe('false')
+    })
+
+    it('opens every cover in place, whatever the row count, and closes again', async () => {
+      const wrapper = mountScroller({ type: 'recently-added', books, rows: 2 })
+      await measure(wrapper, 900)
+      expect(bandTitles(wrapper)).toHaveLength(2)
+
+      await seeAll(wrapper)!.trigger('click')
+      expect(bandTitles(wrapper)).toHaveLength(1)
+      expect(bandTitles(wrapper)[0]).toHaveLength(6)
+      expect(seeAll(wrapper)?.text()).toBe('Show less')
+
+      await seeAll(wrapper)!.trigger('click')
+      expect(bandTitles(wrapper)).toHaveLength(2)
+    })
+
+    it('leads to the smart scope itself for a smart scope shelf', () => {
+      const wrapper = mountScroller({ type: 'smart-scope', smartScopeId: 4, books })
+
+      expect(wrapper.getComponent(RouterLinkStub).props('to')).toEqual({ name: 'smartScope', params: { id: 4 } })
+    })
   })
 })

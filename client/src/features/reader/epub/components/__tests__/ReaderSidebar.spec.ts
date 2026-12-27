@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ReaderSidebar from '../ReaderSidebar.vue'
@@ -36,6 +36,8 @@ describe('ReaderSidebar', () => {
       locationMetaByCfi: {},
       activeHref: '',
       expandedHrefs: new Set<string>(),
+      canPin: true,
+      pinned: false,
     }
   }
 
@@ -89,6 +91,52 @@ describe('ReaderSidebar', () => {
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center', inline: 'nearest' })
   })
 
+  it('shows pin state and emits togglePinned from the sidebar header', async () => {
+    const wrapper = mount(ReaderSidebar, {
+      props: makeBaseProps(),
+      global,
+    })
+
+    await wrapper.get('button[aria-label="Pin sidebar"]').trigger('click')
+
+    expect(wrapper.emitted('togglePinned')).toHaveLength(1)
+
+    await wrapper.setProps({ pinned: true })
+
+    const pinButton = wrapper.get('button[aria-label="Unpin sidebar"]')
+    expect(pinButton.attributes('aria-pressed')).toBe('true')
+
+    await pinButton.trigger('click')
+    expect(wrapper.emitted('togglePinned')).toHaveLength(2)
+  })
+
+  it('only closes from the backdrop while unpinned', async () => {
+    const wrapper = mount(ReaderSidebar, {
+      props: makeBaseProps(),
+      global,
+    })
+
+    await wrapper.find('[data-reader-sidebar-backdrop]').trigger('click')
+    expect(wrapper.emitted('close')).toHaveLength(1)
+
+    await wrapper.setProps({ pinned: true })
+    expect(wrapper.find('[data-reader-sidebar-backdrop]').exists()).toBe(false)
+
+    await wrapper.get('button[aria-label="Close sidebar"]').trigger('click')
+    expect(wrapper.emitted('close')).toHaveLength(2)
+  })
+
+  it('keeps the sidebar dismissible when pinning is unavailable', () => {
+    const wrapper = mount(ReaderSidebar, {
+      props: { ...makeBaseProps(), canPin: false },
+      global,
+    })
+
+    expect(wrapper.find('button[aria-label="Pin sidebar"]').exists()).toBe(false)
+    expect(wrapper.find('button[aria-label="Close sidebar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-reader-sidebar-backdrop]').exists()).toBe(true)
+  })
+
   it('navigates and deletes bookmark/annotation entries from sidebar tabs', async () => {
     const wrapper = mount(ReaderSidebar, {
       props: {
@@ -115,22 +163,34 @@ describe('ReaderSidebar', () => {
             id: 9,
             bookId: 1,
             cfi: 'epubcfi(/6/8)',
+            jumpFileId: 101,
+            pageno: null,
             text: 'Highlight text',
             color: '#FACC15',
             style: 'highlight',
             note: 'note',
             chapterTitle: 'Intro',
+            origin: 'web',
+            positionStatus: 'exact',
+            chapterIndex: null,
+            highlightedAt: '2026-02-14T12:00:00.000Z',
             createdAt: '2026-02-14T12:00:00.000Z',
           },
           {
             id: 10,
             bookId: 1,
             cfi: 'epubcfi(/6/12)',
+            jumpFileId: 101,
+            pageno: null,
             text: 'Second highlight',
             color: '#38BDF8',
             style: 'underline',
             note: null,
             chapterTitle: null,
+            origin: 'web',
+            positionStatus: 'exact',
+            chapterIndex: null,
+            highlightedAt: '2026-02-15T12:00:00.000Z',
             createdAt: '2026-02-15T12:00:00.000Z',
           },
         ],
@@ -145,7 +205,7 @@ describe('ReaderSidebar', () => {
 
     const tabButtons = wrapper.findAll('button')
 
-    const bookmarksTab = tabButtons.find((btn) => btn.text().includes('Bookmarks'))
+    const bookmarksTab = tabButtons.find((btn) => btn.text().includes('Marks'))
     await bookmarksTab?.trigger('click')
 
     expect(wrapper.text()).toContain('Chapter 1 - 12%')
@@ -159,7 +219,7 @@ describe('ReaderSidebar', () => {
     await bookmarkDelete?.trigger('click')
     expect(wrapper.emitted('deleteBookmark')?.[0]).toEqual([1])
 
-    const highlightsTab = wrapper.findAll('button').find((btn) => btn.text().includes('Highlights'))
+    const highlightsTab = wrapper.findAll('button').find((btn) => btn.text().includes('Notes'))
     await highlightsTab?.trigger('click')
 
     expect(wrapper.text()).toContain('Chapter 3 - 45%')
@@ -172,6 +232,42 @@ describe('ReaderSidebar', () => {
     expect(wrapper.emitted('deleteAnnotation')?.[0]).toEqual([9])
   })
 
+  it('renames a bookmark and sets its note from an accessible dialog', async () => {
+    const wrapper = mount(ReaderSidebar, {
+      props: {
+        ...makeBaseProps(),
+        bookmarks: [{ id: 4, bookId: 1, cfi: 'epubcfi(/6/2)', title: 'Chapter 1', note: null, createdAt: '2026-02-14T12:00:00.000Z' }],
+      },
+      global,
+      attachTo: document.body,
+    })
+
+    await wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Marks'))
+      ?.trigger('click')
+    await wrapper.get('button[aria-label="Edit bookmark"]').trigger('click')
+    await flushPromises()
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')
+    expect(dialog?.getAttribute('aria-modal')).toBe('true')
+    const [title] = dialog!.querySelectorAll('input')
+    const note = dialog!.querySelector('textarea')!
+    expect(title!.value).toBe('Chapter 1')
+    expect(document.querySelector(`label[for="${title!.id}"]`)?.textContent).toBe('Title')
+    title!.value = '  The storm  '
+    title!.dispatchEvent(new Event('input'))
+    note.value = 'Reread before the exam'
+    note.dispatchEvent(new Event('input'))
+    await flushPromises()
+    dialog!.querySelector('form')!.dispatchEvent(new Event('submit'))
+    await flushPromises()
+
+    expect(wrapper.emitted('editBookmark')?.[0]).toEqual([4, 'The storm', 'Reread before the exam'])
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    wrapper.unmount()
+  })
+
   it('applies highlight search, filters, and sorting controls', async () => {
     const wrapper = mount(ReaderSidebar, {
       props: {
@@ -181,22 +277,34 @@ describe('ReaderSidebar', () => {
             id: 11,
             bookId: 1,
             cfi: 'epubcfi(/6/4)',
+            jumpFileId: 101,
+            pageno: null,
             text: 'Alpha quote',
             color: '#FACC15',
             style: 'highlight',
             note: null,
             chapterTitle: null,
+            origin: 'web',
+            positionStatus: 'exact',
+            chapterIndex: null,
+            highlightedAt: '2026-02-13T12:00:00.000Z',
             createdAt: '2026-02-13T12:00:00.000Z',
           },
           {
             id: 12,
             bookId: 1,
             cfi: 'epubcfi(/6/10)',
+            jumpFileId: 101,
+            pageno: null,
             text: 'Beta insight',
             color: '#38BDF8',
             style: 'underline',
             note: 'note here',
             chapterTitle: 'Chapter Ten',
+            origin: 'web',
+            positionStatus: 'exact',
+            chapterIndex: null,
+            highlightedAt: '2026-02-16T12:00:00.000Z',
             createdAt: '2026-02-16T12:00:00.000Z',
           },
         ],
@@ -208,7 +316,7 @@ describe('ReaderSidebar', () => {
       global,
     })
 
-    const highlightsTab = wrapper.findAll('button').find((btn) => btn.text().includes('Highlights'))
+    const highlightsTab = wrapper.findAll('button').find((btn) => btn.text().includes('Notes'))
     await highlightsTab?.trigger('click')
 
     const searchInput = wrapper.find('input[placeholder="Search highlights..."]')
@@ -227,6 +335,29 @@ describe('ReaderSidebar', () => {
     await selects[0]?.setValue('oldest')
     const visibleRows = wrapper.findAll('li')
     expect(visibleRows[0]?.text()).toContain('Beta insight')
+  })
+
+  it('does not navigate chapters when navigation is locked', async () => {
+    const wrapper = mount(ReaderSidebar, {
+      props: {
+        ...makeBaseProps(),
+        chapters: [
+          {
+            label: 'Chapter 1',
+            href: 'ch1.xhtml#start',
+            subitems: [],
+          },
+        ],
+        navigationLocked: true,
+      },
+      global,
+    })
+
+    const chapterButton = wrapper.findAll('button').find((btn) => btn.text().includes('Chapter 1'))
+    await chapterButton?.trigger('click')
+
+    expect(chapterButton?.attributes('disabled')).toBeDefined()
+    expect(wrapper.emitted('navigateChapter')).toBeUndefined()
   })
 
   it('filters bookmarks, sorts by date, and skips bookmark navigation when CFI is missing', async () => {
@@ -253,7 +384,7 @@ describe('ReaderSidebar', () => {
       global,
     })
 
-    const bookmarksTab = wrapper.findAll('button').find((btn) => btn.text().includes('Bookmarks'))
+    const bookmarksTab = wrapper.findAll('button').find((btn) => btn.text().includes('Marks'))
     await bookmarksTab?.trigger('click')
 
     expect(wrapper.text()).toContain('Location unavailable')
@@ -282,11 +413,17 @@ describe('ReaderSidebar', () => {
             id: 31,
             bookId: 1,
             cfi: 'epubcfi(/6/8)',
+            jumpFileId: 101,
+            pageno: null,
             text: 'Custom color text',
             color: '#abc123',
             style: 'highlight',
             note: null,
             chapterTitle: null,
+            origin: 'web',
+            positionStatus: 'exact',
+            chapterIndex: null,
+            highlightedAt: '2026-02-11T12:00:00.000Z',
             createdAt: '2026-02-11T12:00:00.000Z',
           },
         ],
@@ -294,7 +431,7 @@ describe('ReaderSidebar', () => {
       global,
     })
 
-    const highlightsTab = wrapper.findAll('button').find((btn) => btn.text().includes('Highlights'))
+    const highlightsTab = wrapper.findAll('button').find((btn) => btn.text().includes('Notes'))
     await highlightsTab?.trigger('click')
     expect(wrapper.text()).toContain('Custom (#ABC123)')
 

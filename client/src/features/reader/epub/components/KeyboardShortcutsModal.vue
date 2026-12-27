@@ -1,38 +1,43 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
-import { Keyboard, X } from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { Info, Keyboard, X } from '@lucide/vue'
+import { useLegalNotices } from '@/components/legal/useLegalNotices'
+
+const { t } = useI18n()
+const { openLegalNotices } = useLegalNotices()
 
 const emit = defineEmits<{
   close: []
 }>()
 
-const shortcutGroups = [
+const shortcutGroups = computed(() => [
   {
-    title: 'Panels',
+    title: t('reader.shortcuts.groups.panels'),
     shortcuts: [
-      { key: 't', description: 'Toggle table of contents' },
-      { key: 's', description: 'Toggle search' },
-      { key: '?', description: 'Show/hide this help' },
-      { key: 'Esc', description: 'Close panel' },
+      { key: 't', description: t('reader.shortcuts.toggleToc') },
+      { key: 's', description: t('reader.shortcuts.toggleSearch') },
+      { key: '?', description: t('reader.shortcuts.toggleHelp') },
+      { key: 'Esc', description: t('reader.shortcuts.closePanel') },
     ],
   },
   {
-    title: 'Reading',
+    title: t('reader.shortcuts.groups.reading'),
     shortcuts: [
-      { key: '← →', description: 'Previous/next page' },
-      { key: 'Home', description: 'Go to start of book' },
-      { key: 'End', description: 'Go to end of book' },
+      { key: '← →', description: t('reader.shortcuts.prevNextPage') },
+      { key: 'Home', description: t('reader.shortcuts.goToStart') },
+      { key: 'End', description: t('reader.shortcuts.goToEnd') },
     ],
   },
   {
-    title: 'Actions',
+    title: t('reader.shortcuts.groups.actions'),
     shortcuts: [
-      { key: 'b', description: 'Toggle bookmark' },
-      { key: 'f', description: 'Toggle fullscreen' },
-      { key: 'm', description: 'Cycle footer info mode' },
+      { key: 'b', description: t('reader.shortcuts.toggleBookmark') },
+      { key: 'f', description: t('reader.shortcuts.toggleFullscreen') },
+      { key: 'm', description: t('reader.shortcuts.cycleFooterMode') },
     ],
   },
-]
+])
 
 function onKeyDown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
@@ -48,17 +53,22 @@ function handleBackdropClick(e: MouseEvent) {
   }
 }
 
+function openAboutBookOrbit() {
+  emit('close')
+  openLegalNotices()
+}
+
 onMounted(() => document.addEventListener('keydown', onKeyDown, true))
 onUnmounted(() => document.removeEventListener('keydown', onKeyDown, true))
 </script>
 
 <template>
-  <div data-backdrop class="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 px-4 backdrop-blur-sm" @click="handleBackdropClick">
+  <div data-backdrop class="fixed inset-0 z-[60] flex items-center justify-center bg-scrim px-4" @click="handleBackdropClick">
     <div class="w-full max-w-md rounded-xl border border-border/80 bg-card shadow-2xl">
       <div class="flex items-center justify-between border-b border-border/80 bg-gradient-to-br from-muted/75 via-card to-muted/40 px-4 py-3">
         <div class="inline-flex items-center gap-2">
           <Keyboard :size="14" class="text-primary" />
-          <h2 class="text-sm font-semibold text-foreground">Keyboard Shortcuts</h2>
+          <h2 class="text-sm font-semibold text-foreground">{{ t('reader.shortcuts.title') }}</h2>
         </div>
 
         <button class="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground" @click="emit('close')">
@@ -83,6 +93,17 @@ onUnmounted(() => document.removeEventListener('keydown', onKeyDown, true))
             </div>
           </div>
         </section>
+      </div>
+
+      <div class="flex justify-end border-t border-border/80 px-4 py-2.5">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-foreground outline-hidden hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+          @click="openAboutBookOrbit"
+        >
+          <Info :size="13" aria-hidden="true" />
+          {{ t('components.legalNotices.about') }}
+        </button>
       </div>
     </div>
   </div>

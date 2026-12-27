@@ -16,7 +16,9 @@ import { DB } from '../../../src/db';
 import * as schema from '../../../src/db/schema';
 import { MetadataService } from '../../../src/modules/metadata/metadata.service';
 import { BookDockWatcherService } from '../../../src/modules/book-dock/book-dock-watcher.service';
+import { allowAppAttest } from '../allow-app-attest';
 import { makeMetadataNoopMock, seedLibrary, waitForScanCompletion, type MetadataNoopMock } from '../app-harness';
+import { createSlotCoverArtifacts, type SlotCoverArtifactOptions } from '../slot-cover-artifacts';
 import {
   buildFb2Fixture,
   createAuthorizationFixtureRoot,
@@ -82,10 +84,12 @@ export interface CreateBookDockRowInput {
   confidence?: number | null;
   errorMessage?: string | null;
   metadataEditedAt?: Date | null;
+  uploadedBy?: number | null;
 }
 
 export interface CreateReadingSessionInput {
   userId: number;
+  bookId: number;
   bookFileId: number;
   startedAt: Date;
   endedAt: Date;
@@ -98,7 +102,13 @@ export function authHeader(token: string): Record<string, string> {
   return { authorization: `Bearer ${token}` };
 }
 
-export async function createAuthorizationMatrixE2EContext(): Promise<AuthorizationMatrixE2EContext> {
+export async function createAuthorizationMatrixE2EContext(
+  options: {
+    stubAppAttest?: boolean;
+    /** Scans read the files and apply path rules, which `metadataMock` otherwise stands in for. */
+    readsFiles?: boolean;
+  } = {},
+): Promise<AuthorizationMatrixE2EContext> {
   const fixture = await createAuthorizationFixtureRoot();
   const envSnapshot: EnvSnapshot = {
     appDataPath: process.env.APP_DATA_PATH,
@@ -107,12 +117,11 @@ export async function createAuthorizationMatrixE2EContext(): Promise<Authorizati
   process.env.APP_DATA_PATH = fixture.booksPath;
 
   const metadataMock = makeMetadataNoopMock();
-  const moduleFixture = await Test.createTestingModule({
+  const builder = Test.createTestingModule({
     imports: [AppModule],
-  })
-    .overrideProvider(MetadataService)
-    .useValue(metadataMock)
-    .compile();
+  });
+  if (!options.readsFiles) builder.overrideProvider(MetadataService).useValue(metadataMock);
+  const moduleFixture = await (options.stubAppAttest ? allowAppAttest(builder) : builder).compile();
 
   const app = moduleFixture.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
   app.setGlobalPrefix('api/v1');
@@ -306,18 +315,9 @@ export async function locateBookByAbsolutePath(ctx: AuthorizationMatrixE2EContex
 export async function createBookCoverArtifacts(
   ctx: AuthorizationMatrixE2EContext,
   bookId: number,
-  options: {
-    coverExtension?: 'jpg' | 'png';
-    coverContent?: Buffer;
-    thumbnailContent?: Buffer;
-  } = {},
+  options: SlotCoverArtifactOptions = {},
 ): Promise<void> {
-  const coverExtension = options.coverExtension ?? 'jpg';
-  const coverContent = options.coverContent ?? Buffer.from(`cover-${bookId}`, 'utf8');
-  const thumbnailContent = options.thumbnailContent ?? Buffer.from(`thumbnail-${bookId}`, 'utf8');
-
-  await writeFixtureFile(ctx.fixture.booksPath, `covers/${bookId}/cover.${coverExtension}`, coverContent);
-  await writeFixtureFile(ctx.fixture.booksPath, `covers/${bookId}/thumbnail.jpg`, thumbnailContent);
+  await createSlotCoverArtifacts(ctx, bookId, options);
 }
 
 export async function createBookDockRow(
@@ -346,6 +346,7 @@ export async function createBookDockRow(
       confidence: input.confidence ?? null,
       errorMessage: input.errorMessage ?? null,
       metadataEditedAt: input.metadataEditedAt ?? null,
+      uploadedBy: input.uploadedBy ?? null,
     })
     .returning();
 
@@ -405,6 +406,7 @@ export async function createReadingSession(
     .insert(schema.readingSessions)
     .values({
       userId: input.userId,
+      bookId: input.bookId,
       bookFileId: input.bookFileId,
       sessionId: input.sessionId ?? `session-${randomUUID()}`,
       startedAt: input.startedAt,

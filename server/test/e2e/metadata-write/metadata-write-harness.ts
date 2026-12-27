@@ -15,6 +15,7 @@ import * as schema from '../../../src/db/schema';
 import { bookFiles, books, fileWriteLog, libraries, libraryFolders, scanJobs } from '../../../src/db/schema';
 import { GlobalExceptionFilter } from '../../../src/common/filters/http-exception.filter';
 import { createMetadataWriteFixtureRoot, type MetadataWriteFixtureRoot } from './metadata-write-fixture-builder';
+import { allowAppAttest } from '../allow-app-attest';
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -65,10 +66,14 @@ export type LibraryFileWritePatch = {
   fileWriteWriteCover?: boolean;
   fileWriteEpubEnabled?: boolean;
   fileWriteEpubMaxFileSizeMb?: number;
+  fileWriteFb2Enabled?: boolean;
+  fileWriteFb2MaxFileSizeMb?: number;
   fileWritePdfEnabled?: boolean;
   fileWritePdfMaxFileSizeMb?: number;
   fileWriteCbxEnabled?: boolean;
   fileWriteCbxMaxFileSizeMb?: number;
+  fileWriteAudioEnabled?: boolean;
+  fileWriteAllFiles?: boolean;
 };
 
 export function authHeader(token: string): Record<string, string> {
@@ -87,9 +92,11 @@ export async function createMetadataWriteE2EContext(): Promise<MetadataWriteE2EC
   process.env.FILE_WRITE_DEBOUNCE_MS = '25';
   process.env.FILE_WRITE_MAX_CONCURRENT_WRITES = '1';
 
-  const moduleFixture = await Test.createTestingModule({
-    imports: [AppModule],
-  }).compile();
+  const moduleFixture = await allowAppAttest(
+    Test.createTestingModule({
+      imports: [AppModule],
+    }),
+  ).compile();
 
   const app = moduleFixture.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
   app.setGlobalPrefix('api/v1');
@@ -132,14 +139,18 @@ export async function createLibraryWithFolder(
     fileWriteEnabled?: boolean;
     fileWriteWriteCover?: boolean;
     fileWriteEpubEnabled?: boolean;
+    fileWriteFb2Enabled?: boolean;
+    fileWriteFb2MaxFileSizeMb?: number;
     fileWritePdfEnabled?: boolean;
     fileWriteCbxEnabled?: boolean;
     fileWriteCbxMaxFileSizeMb?: number;
     fileWriteEpubMaxFileSizeMb?: number;
     fileWritePdfMaxFileSizeMb?: number;
+    /** Where the library folder is created instead of the fixture's books folder, such as another filesystem. */
+    basePath?: string;
   } = {},
 ): Promise<CreatedLibrary> {
-  const folderPath = `${ctx.fixture.booksPath}/library-${randomUUID()}`;
+  const folderPath = `${options.basePath ?? ctx.fixture.booksPath}/library-${randomUUID()}`;
   await mkdir(folderPath, { recursive: true });
 
   const [library] = await ctx.db
@@ -155,6 +166,8 @@ export async function createLibraryWithFolder(
       fileWriteEnabled: options.fileWriteEnabled ?? false,
       fileWriteWriteCover: options.fileWriteWriteCover ?? true,
       fileWriteEpubEnabled: options.fileWriteEpubEnabled ?? true,
+      fileWriteFb2Enabled: options.fileWriteFb2Enabled ?? false,
+      fileWriteFb2MaxFileSizeMb: options.fileWriteFb2MaxFileSizeMb ?? 100,
       fileWritePdfEnabled: options.fileWritePdfEnabled ?? true,
       fileWriteCbxEnabled: options.fileWriteCbxEnabled ?? false,
       fileWriteCbxMaxFileSizeMb: options.fileWriteCbxMaxFileSizeMb ?? 500,
@@ -184,10 +197,14 @@ export async function setLibraryFileWriteSettings(db: Db, libraryId: number, pat
   if (patch.fileWriteWriteCover !== undefined) updateValues.fileWriteWriteCover = patch.fileWriteWriteCover;
   if (patch.fileWriteEpubEnabled !== undefined) updateValues.fileWriteEpubEnabled = patch.fileWriteEpubEnabled;
   if (patch.fileWriteEpubMaxFileSizeMb !== undefined) updateValues.fileWriteEpubMaxFileSizeMb = patch.fileWriteEpubMaxFileSizeMb;
+  if (patch.fileWriteFb2Enabled !== undefined) updateValues.fileWriteFb2Enabled = patch.fileWriteFb2Enabled;
+  if (patch.fileWriteFb2MaxFileSizeMb !== undefined) updateValues.fileWriteFb2MaxFileSizeMb = patch.fileWriteFb2MaxFileSizeMb;
   if (patch.fileWritePdfEnabled !== undefined) updateValues.fileWritePdfEnabled = patch.fileWritePdfEnabled;
   if (patch.fileWritePdfMaxFileSizeMb !== undefined) updateValues.fileWritePdfMaxFileSizeMb = patch.fileWritePdfMaxFileSizeMb;
   if (patch.fileWriteCbxEnabled !== undefined) updateValues.fileWriteCbxEnabled = patch.fileWriteCbxEnabled;
   if (patch.fileWriteCbxMaxFileSizeMb !== undefined) updateValues.fileWriteCbxMaxFileSizeMb = patch.fileWriteCbxMaxFileSizeMb;
+  if (patch.fileWriteAudioEnabled !== undefined) updateValues.fileWriteAudioEnabled = patch.fileWriteAudioEnabled;
+  if (patch.fileWriteAllFiles !== undefined) updateValues.fileWriteAllFiles = patch.fileWriteAllFiles;
 
   if (Object.keys(updateValues).length > 0) {
     await db.update(libraries).set(updateValues).where(eq(libraries.id, libraryId));

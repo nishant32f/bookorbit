@@ -1,306 +1,159 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import {
-  AlertTriangle,
-  Settings2,
-  Trash2,
-  ChevronDown,
-  ChevronUp,
-  ArrowUpDown,
-  Aperture,
-  FileSpreadsheet,
-  Search,
-  SlidersHorizontal,
-  X,
-} from 'lucide-vue-next'
-import VirtualBookGrid from '@/features/book/components/VirtualBookGrid.vue'
-import BookListRow from '@/features/book/components/BookListRow.vue'
-import VirtualBookTable from '@/features/book/components/VirtualBookTable.vue'
-import TableColumnPanel from '@/features/book/components/TableColumnPanel.vue'
-import BookQuickView from '@/features/book/components/BookQuickView.vue'
-import ViewHeader from '@/components/ViewHeader.vue'
-import SmartScopeEditorPanel from '@/features/smart-scope/components/SmartScopeEditorPanel.vue'
-import SelectionActionBar from '@/components/SelectionActionBar.vue'
-import AddToCollectionSheet from '@/features/collection/components/AddToCollectionSheet.vue'
-import BulkUpdateTagsDialog from '@/features/book/components/BulkUpdateTagsDialog.vue'
-import BulkEditMetadataDialog from '@/features/book/components/BulkEditMetadataDialog.vue'
-import MetadataExportDialog from '@/features/book/components/MetadataExportDialog.vue'
-import SendBookDialog from '@/features/email/components/SendBookDialog.vue'
-import DeleteBookDialog from '@/features/book/components/DeleteBookDialog.vue'
+import { useI18n } from 'vue-i18n'
 import { toast } from 'vue-sonner'
-import { useSmartScope } from '@/features/smart-scope/composables/useSmartScope'
-import { useSmartScopes } from '@/features/smart-scope/composables/useSmartScopes'
-import { useDisplaySettings } from '@/composables/useDisplaySettings'
-import { useEffectiveViewMode } from '@/composables/useEffectiveViewMode'
-import { useViewDisplaySettings } from '@/composables/useViewDisplaySettings'
-import { useViewSearch } from '@/features/book/composables/useViewSearch'
-import FilterSummary from '@/features/book/components/FilterSummary.vue'
-import { SORT_FIELD_LABELS } from '@/features/book/lib/filter-labels'
-import { DEFAULT_COVER_ASPECT_RATIO } from '@/features/book/lib/cover-aspect-ratio'
-import { usePageTitle } from '@/composables/usePageTitle'
-import { useBookNavigation } from '@/features/book/composables/useBookNavigation'
-import { useBookViewContext } from '@/features/book/composables/useBookViewContext'
-import { useBookTableShell } from '@/features/book/composables/useBookTableShell'
-import { useInfiniteScrollSentinel } from '@/features/book/composables/useInfiniteScrollSentinel'
-import { useSavedViews, type SavedView } from '@/features/book/composables/useSavedViews'
-import { usePermissions } from '@/features/auth/composables/usePermissions'
-import { useBulkEditMetadata } from '@/features/book/composables/useBulkEditMetadata'
-import type { BulkEditFields } from '@/features/book/composables/useBulkEditMetadata'
-import type { BookCard, GroupRule, SortField, SortSpec } from '@bookorbit/types'
+import { formatNumber } from '@/i18n/formatters'
+import { AlertTriangle, Aperture, FileSpreadsheet, Settings2, Share2, Tablet, Trash2 } from '@lucide/vue'
+import { DropdownMenuCheckboxItem, DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import EntityNotFound from '@/components/EntityNotFound.vue'
+import BrowseHeader from '@/components/browse-header/BrowseHeader.vue'
+import BrowseHeaderFacts from '@/components/browse-header/BrowseHeaderFacts.vue'
+import BrowseInlineGroup from '@/components/browse-header/BrowseInlineGroup.vue'
+import BrowseRuleChips from '@/components/browse-header/BrowseRuleChips.vue'
+import BrowsePageMenu from '@/components/browse-header/BrowsePageMenu.vue'
+import { barDivider, outlineButton, type BrowseHeaderFact } from '@/components/browse-header/browse-header'
+import BookListContent from '@/features/book/components/list-page/BookListContent.vue'
+import BookListDialogs from '@/features/book/components/list-page/BookListDialogs.vue'
+import BookListToolbar from '@/features/book/components/list-page/BookListToolbar.vue'
+import { useBookListPage } from '@/features/book/composables/useBookListPage'
+import { DEFAULT_SORT } from '@/features/book/lib/sort-defaults'
+import SmartScopeEditorPanel from '@/features/smart-scope/components/SmartScopeEditorPanel.vue'
+import ShareSmartScopeDialog from '@/features/smart-scope/components/ShareSmartScopeDialog.vue'
+import { useSmartScopeListRefresh } from '@/features/smart-scope/composables/useSmartScopeListRefresh'
+import { useSmartScopes } from '@/features/smart-scope/composables/useSmartScopes'
+import { useSmartScopeKoboSync } from '@/features/smart-scope/composables/useSmartScopeKoboSync'
+import { usePageTitle } from '@/composables/usePageTitle'
+import { entityCount } from '@/lib/entity-count'
+import { cn } from '@/lib/utils'
+import { normalizeCoverAspectRatio, type CoverAspectRatio, type GroupRule, type SortSpec } from '@bookorbit/types'
 
+const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { viewMode, effectiveViewMode } = useEffectiveViewMode()
-const { hasPermission, isDemoRestrictedAccount } = usePermissions()
-const { smartScopeFilterExpanded } = useDisplaySettings()
 
-const smartScopeId = computed(() => Number(route.params.id))
-const tableSort = ref<SortSpec[]>([{ field: 'title', dir: 'asc' }])
-const coverAspectRatio = computed(() => DEFAULT_COVER_ASPECT_RATIO)
-const { coverSize, gridGap } = useViewDisplaySettings('smartScope', smartScopeId, coverAspectRatio)
-const { tableDensity } = useDisplaySettings()
-const { allSavedViews, saveView, renameView, deleteView, duplicateView, toggleFavorite, importViews } = useSavedViews('smartScope', smartScopeId)
-
-const { searchQuery, debouncedQuery, clearSearch } = useViewSearch()
-const {
-  items: books,
-  total,
-  loading,
-  initialized: booksInitialized,
-  error: booksError,
-  hasMore,
-  load,
-  clear,
-} = useSmartScope(smartScopeId, debouncedQuery, tableSort)
-const { setBookContext } = useBookNavigation()
-useBookViewContext(books, total, () => load())
+const smartScopeId = shallowRef(Number(route.params.id))
 const { smartScopes, loaded: smartScopesLoaded, error: smartScopesError, fetchSmartScopes, deleteSmartScope } = useSmartScopes()
-const smartScopeNotFound = ref(false)
-const smartScopeLoadError = computed(() => smartScopesError.value ?? booksError.value)
-
 const smartScope = computed(() => smartScopes.value.find((l) => l.id === smartScopeId.value))
+const smartScopeNotFound = ref(false)
+const coverAspectRatio = computed<CoverAspectRatio>(() => normalizeCoverAspectRatio(smartScope.value?.coverAspectRatio))
+const scopeDefaultSort = computed<SortSpec[]>(() => (smartScope.value?.defaultSort?.length ? [...smartScope.value.defaultSort] : DEFAULT_SORT))
+// A scope's own default sort arrives with the scope, so nothing is asked for until it has loaded.
+const scopeQueryReady = ref(false)
+
+const page = useBookListPage({
+  viewType: 'smartScope',
+  scopeId: smartScopeId,
+  listEndpoint: (id) => `/api/v1/smart-scopes/${id}/books/query`,
+  bucketsEndpoint: (id) => `/api/v1/smart-scopes/${id}/books/jump-buckets`,
+  defaultSort: scopeDefaultSort,
+  collapseScope: (id) => ({ smartScopeId: id }),
+  coverAspectRatio,
+  enabled: scopeQueryReady,
+  backupFilePrefix: 'smart-scope',
+})
+
+useSmartScopeListRefresh(smartScope, () => page.reload())
+
+const smartScopeLoadError = computed(() => smartScopesError.value ?? page.booksError)
+
 const pageTitle = computed(() => {
-  if (smartScope.value?.name) return `SmartScope · ${smartScope.value.name}`
-  return Number.isFinite(smartScopeId.value) ? `SmartScope #${smartScopeId.value}` : 'SmartScope'
+  if (smartScope.value?.name) return t('views.smartScope.pageTitle', { name: smartScope.value.name })
+  return Number.isFinite(smartScopeId.value) ? t('views.smartScope.pageTitleWithId', { id: smartScopeId.value }) : t('views.smartScope.title')
 })
 usePageTitle(pageTitle)
 
-const sortChip = computed(() => {
-  const specs = smartScope.value?.defaultSort
-  if (!specs?.length) return null
-  return specs.map((s) => `${SORT_FIELD_LABELS[s.field as SortField] ?? s.field} ${s.dir === 'asc' ? '↑' : '↓'}`).join(', ')
-})
-
-const filterExpanded = smartScopeFilterExpanded
-const mobileControlsExpanded = ref(false)
-
-function handleSaveCurrentView(name: string) {
-  if (!tableRef.value) return
-  saveView({
-    name,
-    layout: tableRef.value.currentLayout,
-    sort: tableSort.value,
-  })
-}
-
-function handleApplySavedView(view: SavedView) {
-  tableRef.value?.applyPreset(view.layout, view.sort)
-}
-
-function handleExportTableBackup() {
-  const blob = new Blob(
-    [
-      JSON.stringify(
-        {
-          version: 1,
-          presets: tableRef.value?.allPresets.filter((preset) => !preset.isBuiltIn) ?? [],
-          savedViews: allSavedViews.value,
-        },
-        null,
-        2,
-      ),
-    ],
-    { type: 'application/json' },
-  )
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = `smart-scope-table-backup-${smartScopeId.value ?? 'shared'}.json`
-  anchor.click()
-  URL.revokeObjectURL(url)
-}
-
-async function handleImportTableBackup(file: File) {
-  const raw = await file.text()
-  const parsed = JSON.parse(raw) as { presets?: unknown[]; savedViews?: unknown[] }
-  handleImportPresetBackup((parsed.presets ?? []) as never)
-  importViews((parsed.savedViews ?? []) as SavedView[])
-}
-
-function handleTableDensityChange(value: 'compact' | 'comfortable' | 'roomy') {
-  tableDensity.value = value
-}
-
-function handleSelectAllLoaded(checked: boolean) {
-  const ids = books.value.map((book) => book.id)
-  if (checked) selectAll(ids)
-  else deselectAll(ids)
-}
-
-const {
-  tableRef,
-  handleResetColumns,
-  handleToggleColumn,
-  handleColumnPanelReorder,
-  handleApplyTablePreset,
-  handleSaveTablePreset,
-  handleDeleteTablePreset,
-  handleRenameTablePreset,
-  handleDuplicateTablePreset,
-  handleTogglePresetFavorite,
-  handleImportPresetBackup,
-  selectionMode,
-  selectedIds,
-  selectedCount,
-  enterSelectionMode,
-  exitSelectionMode,
-  selectAll,
-  deselectAll,
-  isSelected,
-  handleSelect,
-  toggleSelectionMode,
-  deleteBookId,
-  deletingBook,
-  cancelDelete,
-  confirmDelete,
-  inFlight,
-  handleBulkRefreshMetadata,
-  handleBulkReExtractCover,
-  handleDownloadFiles,
-  handleBulkSetStatus,
-  handleBulkSetRating,
-  handleBulkUpdateTags,
-  handleBulkSetField,
-  handleBulkSetMetadataLock,
-  handleDeleteSelected,
-  addToCollectionOpen,
-  bulkTagsOpen,
-  bulkEditOpen,
-  sendBookOpen,
-  quickViewBookId,
-  quickViewOpen,
-  handleBookAction,
-  handleTableBookUpdate,
-} = useBookTableShell({
-  books,
-})
-
-const metadataExportOpen = ref(false)
-const visibleExportColumns = computed(() => {
-  if (!tableRef.value) return []
-  return tableRef.value.allColumns.filter((column) => column.visible).map((column) => column.id)
-})
-
-const { submit: submitBulkEdit, submitting: bulkEditSubmitting, selectedCount: bulkEditCount } = useBulkEditMetadata(selectedIds, books)
-
-function handleEditSelected() {
-  const count = selectedIds.value.size
-  if (count === 0) return
-  if (count >= 2) {
-    bulkEditOpen.value = true
-    return
-  }
-  const ids = [...selectedIds.value]
-  setBookContext(ids, ids.length)
-  router.push({ name: 'book-detail', params: { bookId: ids[0] }, query: { tab: 'edit' } })
-  exitSelectionMode()
-}
-
-async function handleBulkEditConfirm(fields: BulkEditFields) {
-  const result = await submitBulkEdit(fields)
-  if (result) {
-    bulkEditOpen.value = false
-    load(true)
-  }
-}
+const scopeRules = computed(() => (smartScope.value?.filter as GroupRule | null | undefined) ?? null)
 
 watch(
   smartScope,
-  (scope) => {
-    tableSort.value = scope?.defaultSort?.length ? [...scope.defaultSort] : [{ field: 'title', dir: 'asc' }]
+  async (scope) => {
+    scopeQueryReady.value = false
+    page.loadSort()
+    if (!scope) return
+    await nextTick()
+    if (smartScope.value?.id === scope.id) scopeQueryReady.value = true
   },
   { immediate: true },
 )
 
 const editorOpen = ref(false)
-const confirmSmartScopeDelete = ref(false)
+const shareOpen = ref(false)
+const confirmDeleteOpen = ref(false)
 const deleting = ref(false)
 
-async function handleDelete() {
-  if (!confirmSmartScopeDelete.value) {
-    confirmSmartScopeDelete.value = true
-    return
+const {
+  isOwner: isSmartScopeOwner,
+  enabled: koboSyncEnabled,
+  canToggle: canToggleKoboSync,
+  pending: koboSyncPending,
+  toggle: toggleKoboSync,
+} = useSmartScopeKoboSync(smartScope)
+
+async function handleToggleKoboSync() {
+  const name = smartScope.value?.name ?? t('views.smartScope.defaultName')
+  try {
+    const next = await toggleKoboSync()
+    if (next === null) return
+    toast.success(next ? t('views.smartScope.toast.koboSyncEnabled', { name }) : t('views.smartScope.toast.koboSyncDisabled', { name }))
+  } catch {
+    toast.error(t('views.smartScope.toast.koboSyncFailed', { name }))
   }
+}
+
+const hasPageMenu = computed(() => isSmartScopeOwner.value || page.canExport || canToggleKoboSync.value)
+
+const headerFacts = computed<BrowseHeaderFact[]>(() => {
+  const facts = page.countFacts(smartScope.value)
+  if (koboSyncEnabled.value) facts.push({ key: 'kobo', text: t('components.browseHeader.facts.syncsToKobo'), icon: Tablet })
+  return facts
+})
+
+const foldedCount = computed(() => {
+  const count = smartScope.value ? entityCount(smartScope.value) : null
+  return count === null ? undefined : formatNumber(count)
+})
+
+function requestDelete() {
+  confirmDeleteOpen.value = true
+}
+
+function cancelDelete() {
+  confirmDeleteOpen.value = false
+}
+
+async function handleDelete() {
   deleting.value = true
-  const name = smartScope.value?.name ?? 'Smart scope'
+  const name = smartScope.value?.name ?? t('views.smartScope.defaultName')
   try {
     await deleteSmartScope(smartScopeId.value)
-    toast.success(`"${name}" deleted`)
+    toast.success(t('views.smartScope.toast.deleted', { name }))
     router.push({ name: 'dashboard' })
   } catch {
-    toast.error(`Failed to delete "${name}"`)
+    toast.error(t('views.smartScope.toast.deleteFailed', { name }))
   } finally {
     deleting.value = false
-    confirmSmartScopeDelete.value = false
+    confirmDeleteOpen.value = false
   }
-}
-
-function isMobileViewport() {
-  return typeof window !== 'undefined' && window.innerWidth < 640
-}
-
-function closeMobileControls() {
-  mobileControlsExpanded.value = false
-  confirmSmartScopeDelete.value = false
-}
-
-function collapseMobileControlsIfNeeded() {
-  if (!mobileControlsExpanded.value) return
-  if (!isMobileViewport()) return
-  closeMobileControls()
-}
-
-function toggleMobileControls() {
-  mobileControlsExpanded.value = !mobileControlsExpanded.value
-}
-
-function toggleFilterSummary() {
-  filterExpanded.value = !filterExpanded.value
-  collapseMobileControlsIfNeeded()
 }
 
 function openEditor() {
+  if (!isSmartScopeOwner.value) return
   editorOpen.value = true
-  confirmSmartScopeDelete.value = false
-  collapseMobileControlsIfNeeded()
 }
 
-function openMetadataExport() {
-  metadataExportOpen.value = true
-  collapseMobileControlsIfNeeded()
+function closeEditor() {
+  editorOpen.value = false
 }
 
-function onSaved() {
-  load(true)
+function openShare() {
+  if (isSmartScopeOwner.value) shareOpen.value = true
 }
 
-const { sentinel } = useInfiniteScrollSentinel({
-  hasMore,
-  loading,
-  loadMore: () => load(),
-})
+function closeShare() {
+  shareOpen.value = false
+}
 
 onMounted(async () => {
   await retrySmartScopeLoad()
@@ -308,377 +161,167 @@ onMounted(async () => {
 
 async function retrySmartScopeLoad() {
   smartScopeNotFound.value = false
-  clear()
   await fetchSmartScopes()
   if (smartScopesError.value) return
   if (!smartScope.value && smartScopesLoaded.value) {
     smartScopeNotFound.value = true
     return
   }
-  if (smartScope.value) {
-    await load(true)
+  if (smartScope.value && page.booksError) {
+    page.resetBooks()
   }
 }
 
 watch(smartScopeId, async () => {
-  clearSearch()
+  closeShare()
+  page.resetNarrowing()
   await retrySmartScopeLoad()
 })
-watch(debouncedQuery, () => {
-  if (smartScope.value) void load(true)
-})
+
+defineOptions({ name: 'SmartScopeView' })
 </script>
 
 <template>
-  <SmartScopeEditorPanel :open="editorOpen" :smartScope="smartScope" @close="editorOpen = false" @saved="onSaved" />
+  <div class="flex h-full flex-col">
+    <SmartScopeEditorPanel :open="editorOpen" :smartScope="smartScope" @close="closeEditor" @saved="page.reload" />
+    <ShareSmartScopeDialog v-if="shareOpen && smartScope && isSmartScopeOwner" :scope="smartScope" @close="closeShare" />
 
-  <BookQuickView
-    :book-id="quickViewBookId"
-    :open="quickViewOpen"
-    @update:open="quickViewOpen = $event"
-    @action="quickViewBookId !== null && handleBookAction({ id: quickViewBookId } as BookCard, $event)"
-  />
+    <BookListDialogs :page="page" />
 
-  <SelectionActionBar
-    :visible="selectionMode"
-    :count="selectedCount"
-    :in-flight="inFlight"
-    @send="sendBookOpen = true"
-    @download="handleDownloadFiles"
-    @export-metadata="openMetadataExport"
-    @add-to-collection="addToCollectionOpen = true"
-    @edit="handleEditSelected"
-    @refresh-metadata="handleBulkRefreshMetadata"
-    @re-extract-cover="handleBulkReExtractCover"
-    @set-status="handleBulkSetStatus"
-    @set-rating="handleBulkSetRating"
-    @edit-tags="bulkTagsOpen = true"
-    @set-field="handleBulkSetField"
-    @lock-metadata="handleBulkSetMetadataLock"
-    @delete="handleDeleteSelected"
-    @exit="exitSelectionMode"
-  />
+    <ConfirmDialog
+      :open="confirmDeleteOpen"
+      :title="t('components.browseHeader.menu.deleteSmartScope')"
+      :description="t('components.browseHeader.menu.confirmDelete', { name: smartScope?.name ?? t('views.smartScope.defaultName') })"
+      :confirm-label="t('common.delete')"
+      :busy="deleting"
+      @confirm="handleDelete"
+      @cancel="cancelDelete"
+    />
 
-  <MetadataExportDialog
-    :open="metadataExportOpen"
-    view-type="smartScope"
-    :selected-book-ids="[...selectedIds]"
-    :selected-count="selectedCount"
-    :total-count="total"
-    :sort="tableSort"
-    :visible-columns="visibleExportColumns"
-    default-scope="selected"
-    @update:open="metadataExportOpen = $event"
-  />
+    <section class="flex flex-1 flex-col min-h-0">
+      <BrowseHeader
+        :eyebrow="t('components.browseHeader.eyebrow.smartScope')"
+        :title="smartScope?.name ?? t('views.smartScope.title')"
+        :icon="smartScope?.icon ?? undefined"
+        fallback-icon="Aperture"
+        :folded-count="foldedCount"
+        :switcher="Number.isFinite(smartScopeId) ? { kind: 'smartScope', id: smartScopeId } : null"
+        :scroll-container="page.mainEl"
+      >
+        <template #facts>
+          <BrowseHeaderFacts :facts="headerFacts" />
+        </template>
 
-  <AddToCollectionSheet
-    :open="addToCollectionOpen"
-    :book-ids="[...selectedIds]"
-    @update:open="addToCollectionOpen = $event"
-    @done="exitSelectionMode"
-  />
-  <BulkUpdateTagsDialog :open="bulkTagsOpen" :book-count="selectedCount" @update:open="bulkTagsOpen = $event" @confirm="handleBulkUpdateTags" />
+        <template #actions>
+          <button v-if="isSmartScopeOwner" type="button" :class="cn(outlineButton, 'hidden md:inline-flex')" @click="openEditor">
+            <Settings2 :size="14" class="text-muted-foreground" aria-hidden="true" />
+            {{ t('components.browseHeader.menu.editRules') }}
+          </button>
+          <BrowsePageMenu v-if="hasPageMenu" :name="smartScope?.name ?? t('views.smartScope.title')">
+            <DropdownMenuItem v-if="isSmartScopeOwner" class="md:hidden" @click="openEditor">
+              <Settings2 :size="14" class="mr-2" />
+              {{ t('components.browseHeader.menu.editRules') }}
+            </DropdownMenuItem>
+            <DropdownMenuItem v-if="isSmartScopeOwner" @select="openShare">
+              <Share2 :size="14" class="me-2" aria-hidden="true" />
+              {{ t('smartScope.transfer.shareAction') }}
+            </DropdownMenuItem>
+            <DropdownMenuItem v-if="page.canExport" @click="page.openMetadataExport">
+              <FileSpreadsheet :size="14" class="mr-2" />
+              {{ t('views.bookView.exportMetadata') }}
+            </DropdownMenuItem>
+            <DropdownMenuCheckboxItem
+              v-if="canToggleKoboSync"
+              :model-value="koboSyncEnabled"
+              :disabled="koboSyncPending"
+              @update:model-value="handleToggleKoboSync"
+            >
+              {{ t('views.smartScope.koboSync.label') }}
+            </DropdownMenuCheckboxItem>
+            <template v-if="isSmartScopeOwner">
+              <DropdownMenuSeparator />
+              <DropdownMenuItem class="text-destructive focus:text-destructive" @click="requestDelete">
+                <Trash2 :size="14" class="mr-2" />
+                {{ t('components.browseHeader.menu.deleteSmartScope') }}
+              </DropdownMenuItem>
+            </template>
+          </BrowsePageMenu>
+        </template>
 
-  <BulkEditMetadataDialog
-    :open="bulkEditOpen"
-    :book-count="bulkEditCount"
-    :submitting="bulkEditSubmitting"
-    @update:open="bulkEditOpen = $event"
-    @confirm="handleBulkEditConfirm"
-  />
-  <SendBookDialog :open="sendBookOpen" :book-ids="[...selectedIds]" @update:open="sendBookOpen = $event" @sent="exitSelectionMode" />
+        <template #bar>
+          <BookListToolbar :page="page" :filter-max-depth="4">
+            <template v-if="scopeRules" #extras>
+              <span :class="barDivider" aria-hidden="true" />
+              <BrowseInlineGroup :label="t('components.browseHeader.facets.rules')" :value="formatNumber(scopeRules.rules.length)" hide-on-phone>
+                <BrowseRuleChips :rules="scopeRules" :editable="isSmartScopeOwner" @edit="openEditor" />
+              </BrowseInlineGroup>
+            </template>
+          </BookListToolbar>
+        </template>
+      </BrowseHeader>
 
-  <DeleteBookDialog :open="deleteBookId !== null" :deleting="deletingBook" @confirm="confirmDelete" @cancel="cancelDelete" />
-
-  <section class="flex h-full flex-col">
-    <ViewHeader
-      :title="smartScope?.name ?? 'SmartScope'"
-      :icon="smartScope?.icon ?? undefined"
-      :total="total"
-      v-model:coverSize="coverSize"
-      v-model:gridGap="gridGap"
-      v-model:viewMode="viewMode"
-      :selection-mode="selectionMode"
-      :searchable="true"
-      :mobile-search-in-menu="false"
-      v-model:searchQuery="searchQuery"
-      @toggle-selection="toggleSelectionMode"
-    >
-      <template #actions>
-        <button
-          class="sm:hidden flex h-8 w-8 items-center justify-center rounded-md border border-input text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          @click="toggleMobileControls"
-        >
-          <SlidersHorizontal :size="14" />
-        </button>
-
-        <button
-          v-if="smartScope?.filter || sortChip"
-          @click="filterExpanded = !filterExpanded"
-          class="hidden md:flex items-center gap-1.5 h-8 px-3 rounded-md border border-input text-sm text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-          :title="filterExpanded ? 'Hide filter' : 'Show filter'"
-        >
-          <component :is="filterExpanded ? ChevronUp : ChevronDown" :size="13" />
-          <span>Filter</span>
-        </button>
-        <button
-          v-if="hasPermission('library_download') && !isDemoRestrictedAccount"
-          @click="openMetadataExport"
-          class="hidden md:flex items-center gap-1.5 h-8 px-3 rounded-md border border-input text-sm text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-        >
-          <FileSpreadsheet :size="13" />
-          <span>Export</span>
-        </button>
-        <button
-          @click="openEditor"
-          class="hidden md:flex items-center gap-1.5 h-8 px-3 rounded-md border border-input text-sm text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-        >
-          <Settings2 :size="13" />
-          <span>Edit</span>
-        </button>
-        <button
-          @click="handleDelete"
-          :disabled="deleting"
-          class="hidden md:flex items-center gap-1.5 h-8 px-3 rounded-md border text-sm transition-colors"
-          :class="
-            confirmSmartScopeDelete
-              ? 'border-destructive text-destructive bg-destructive/10 hover:bg-destructive/20'
-              : 'border-input text-muted-foreground hover:text-destructive hover:border-destructive'
-          "
-        >
-          <Trash2 :size="13" />
-          <span>{{ confirmSmartScopeDelete ? 'Confirm?' : 'Delete' }}</span>
-        </button>
-      </template>
-      <template v-if="effectiveViewMode === 'table'" #columns>
-        <TableColumnPanel
-          v-if="tableRef"
-          :all-columns="tableRef.allColumns"
-          :all-presets="tableRef.allPresets"
-          :saved-views="allSavedViews"
-          :table-density="tableDensity"
-          @toggle-column="handleToggleColumn"
-          @reorder-columns="handleColumnPanelReorder"
-          @apply-preset="handleApplyTablePreset"
-          @save-preset="handleSaveTablePreset"
-          @delete-preset="handleDeleteTablePreset"
-          @rename-preset="handleRenameTablePreset"
-          @duplicate-preset="handleDuplicateTablePreset"
-          @favorite-preset="handleTogglePresetFavorite"
-          @apply-view="handleApplySavedView"
-          @save-view="handleSaveCurrentView"
-          @delete-view="deleteView"
-          @rename-view="renameView"
-          @duplicate-view="duplicateView"
-          @favorite-view="toggleFavorite"
-          @update:density="handleTableDensityChange"
-          @export-backup="handleExportTableBackup"
-          @import-backup="handleImportTableBackup"
-          @reset="handleResetColumns"
-        />
-      </template>
-    </ViewHeader>
-
-    <section v-if="mobileControlsExpanded" class="mb-3 rounded-lg border border-border/70 bg-card/70 p-2 sm:hidden">
-      <div class="mb-2 flex h-9 items-center rounded-md border border-input bg-background px-2.5">
-        <Search :size="13" class="mr-1.5 shrink-0 text-muted-foreground/85" />
-        <input
-          v-model="searchQuery"
-          type="search"
-          placeholder="Search title, author, series, narrator..."
-          class="mobile-search-input h-full w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/85"
-        />
-        <button v-if="searchQuery.trim()" class="ml-1 text-muted-foreground/85 transition-colors hover:text-foreground" @click="clearSearch">
-          <X :size="12" />
-        </button>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          v-if="smartScope?.filter || sortChip"
-          @click="toggleFilterSummary"
-          class="flex h-8 items-center gap-1.5 rounded-md border border-input px-2.5 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-        >
-          <component :is="filterExpanded ? ChevronUp : ChevronDown" :size="13" />
-          <span>{{ filterExpanded ? 'Hide Filter' : 'Show Filter' }}</span>
-        </button>
-        <button
-          v-if="hasPermission('library_download') && !isDemoRestrictedAccount"
-          @click="openMetadataExport"
-          class="flex h-8 items-center gap-1.5 rounded-md border border-input px-2.5 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-        >
-          <FileSpreadsheet :size="13" />
-          <span>Export</span>
-        </button>
-        <button
-          @click="openEditor"
-          class="flex h-8 items-center gap-1.5 rounded-md border border-input px-2.5 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-        >
-          <Settings2 :size="13" />
-          <span>Edit</span>
-        </button>
-        <button
-          @click="handleDelete"
-          :disabled="deleting"
-          class="flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-sm transition-colors"
-          :class="
-            confirmSmartScopeDelete
-              ? 'border-destructive text-destructive bg-destructive/10 hover:bg-destructive/20'
-              : 'border-input text-muted-foreground hover:text-destructive hover:border-destructive'
-          "
-        >
-          <Trash2 :size="13" />
-          <span>{{ confirmSmartScopeDelete ? 'Confirm?' : 'Delete' }}</span>
-        </button>
-        <button
-          class="flex h-8 items-center gap-1.5 rounded-md border border-input px-2.5 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          @click="closeMobileControls"
-        >
-          <X :size="13" />
-          <span>Close</span>
-        </button>
-      </div>
-    </section>
-
-    <main :class="effectiveViewMode === 'table' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'flex-1 min-h-0 overflow-y-auto'">
-      <div v-if="smartScopeLoadError" class="flex flex-col items-center justify-center gap-3 py-24 text-center">
-        <div class="flex h-16 w-16 items-center justify-center rounded-full bg-destructive/10 text-destructive">
-          <AlertTriangle :size="28" />
-        </div>
-        <p class="text-sm font-medium text-foreground">Could not load this SmartScope</p>
-        <p class="max-w-md text-xs text-muted-foreground">{{ smartScopeLoadError }}</p>
-        <button
-          class="rounded-md border border-input px-3 py-2 text-sm text-foreground transition-colors hover:bg-muted"
-          @click="retrySmartScopeLoad"
-        >
-          Retry
-        </button>
-      </div>
-
-      <EntityNotFound v-else-if="smartScopeNotFound" entity="SmartScope" />
-
-      <template v-else>
-        <!-- Filter summary -->
-        <div
-          v-if="filterExpanded && (smartScope?.filter || sortChip)"
-          class="flex flex-wrap items-center gap-2 mb-4 cursor-pointer"
-          @click="editorOpen = true"
-        >
-          <FilterSummary v-if="smartScope?.filter" :node="smartScope.filter as GroupRule" />
-          <span v-if="sortChip" class="inline-flex items-center text-xs rounded-md border border-border/60 overflow-hidden">
-            <span class="inline-flex items-center gap-1 px-2 py-0.5 bg-muted text-muted-foreground border-r border-border/60">
-              <ArrowUpDown :size="10" class="shrink-0" />
-              <span class="font-semibold">Sort</span>
-            </span>
-            <span class="px-2 py-0.5 bg-muted/40 text-foreground font-medium">{{ sortChip }}</span>
-          </span>
-        </div>
-
-        <!-- Empty state: no rules configured -->
-        <div
-          v-if="booksInitialized && !loading && !smartScope?.filter && books.length === 0"
-          class="flex flex-col items-center justify-center py-24 gap-4 text-center"
-        >
-          <div class="h-16 w-16 rounded-full bg-muted flex items-center justify-center">
-            <Settings2 :size="28" class="text-muted-foreground/70" />
+      <main
+        :ref="page.bindMain"
+        :class="page.effectiveViewMode === 'table' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'flex-1 min-h-0 overflow-y-auto'"
+      >
+        <div v-if="smartScopeLoadError" class="flex flex-col items-center justify-center gap-3 py-24 text-center">
+          <div class="flex h-16 w-16 items-center justify-center rounded-full bg-destructive/10 text-destructive">
+            <AlertTriangle :size="28" />
           </div>
-          <div class="flex flex-col gap-1">
-            <p class="text-sm font-medium text-foreground">No rules configured</p>
-            <p class="text-xs text-muted-foreground max-w-xs">
-              Open the editor to define which books appear in this smartScope using filters and sort rules.
-            </p>
-          </div>
+          <p class="text-sm font-medium text-foreground">{{ t('views.smartScope.loadError') }}</p>
+          <p class="max-w-md text-xs text-muted-foreground">{{ smartScopeLoadError }}</p>
           <button
-            @click="editorOpen = true"
-            class="h-9 px-5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+            class="rounded-md border border-input px-3 py-2 text-sm text-foreground transition-colors hover:bg-muted"
+            @click="retrySmartScopeLoad"
           >
-            Configure SmartScope
+            {{ t('views.common.retry') }}
           </button>
         </div>
 
-        <!-- Empty state: rules set but no matches -->
-        <div
-          v-else-if="booksInitialized && !loading && books.length === 0 && smartScope?.filter"
-          class="flex flex-col items-center justify-center py-24 gap-3 text-center"
-        >
-          <div class="h-16 w-16 rounded-full bg-muted flex items-center justify-center">
-            <Aperture :size="28" class="text-muted-foreground/70" />
+        <EntityNotFound v-else-if="smartScopeNotFound" :entity="t('views.entity.smartScope')" />
+
+        <template v-else>
+          <!-- Empty state: no rules configured -->
+          <div
+            v-if="page.booksInitialized && !page.loading && !smartScope?.filter && page.books.length === 0"
+            class="flex flex-col items-center justify-center py-24 gap-4 text-center"
+          >
+            <div class="h-16 w-16 rounded-full bg-muted flex items-center justify-center">
+              <Settings2 :size="28" class="text-muted-foreground" />
+            </div>
+            <div class="flex flex-col gap-1">
+              <p class="text-sm font-medium text-foreground">{{ t('views.smartScope.empty.noRules') }}</p>
+              <p class="text-xs text-muted-foreground max-w-xs">
+                {{ t('views.smartScope.empty.noRulesHint') }}
+              </p>
+            </div>
+            <button
+              v-if="isSmartScopeOwner"
+              @click="openEditor"
+              class="h-9 px-5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+            >
+              {{ t('views.smartScope.empty.configure') }}
+            </button>
           </div>
-          <p class="text-sm font-medium text-foreground">No books match this smartScope</p>
-          <p class="text-xs text-muted-foreground">Try adjusting the filter rules.</p>
-          <button @click="editorOpen = true" class="text-xs text-primary hover:underline">Edit SmartScope</button>
-        </div>
 
-        <!-- Grid view -->
-        <VirtualBookGrid
-          v-if="effectiveViewMode === 'grid' && books.length > 0"
-          :books="books"
-          :cover-size="coverSize"
-          :grid-gap="gridGap"
-          :selection-mode="selectionMode"
-          :is-selected="isSelected"
-          @action="handleBookAction"
-          @select="handleSelect"
-        />
+          <!-- Empty state: rules set but no matches -->
+          <div
+            v-else-if="page.booksInitialized && !page.loading && page.books.length === 0 && smartScope?.filter"
+            class="flex flex-col items-center justify-center py-24 gap-3 text-center"
+          >
+            <div class="h-16 w-16 rounded-full bg-muted flex items-center justify-center">
+              <Aperture :size="28" class="text-muted-foreground" />
+            </div>
+            <p class="text-sm font-medium text-foreground">{{ t('views.smartScope.empty.noMatch') }}</p>
+            <p class="text-xs text-muted-foreground">{{ t('views.smartScope.empty.noMatchHint') }}</p>
+            <button v-if="isSmartScopeOwner" @click="openEditor" class="text-xs text-primary hover:underline">
+              {{ t('views.smartScope.empty.edit') }}
+            </button>
+          </div>
 
-        <!-- List view -->
-        <div v-if="effectiveViewMode === 'list' && books.length > 0" class="flex flex-col divide-y divide-border">
-          <BookListRow
-            v-for="book in books"
-            :key="book.id"
-            :book="book"
-            :selection-mode="selectionMode"
-            :selected="isSelected(book.id)"
-            @select="handleSelect(book.id, $event)"
-            @action="handleBookAction(book, $event)"
-          />
-        </div>
-
-        <!-- Table view -->
-        <VirtualBookTable
-          v-if="effectiveViewMode === 'table'"
-          ref="tableRef"
-          :books="books"
-          :in-flight="inFlight"
-          :sort="tableSort"
-          :has-more="hasMore"
-          :loading="loading"
-          :total="total"
-          view-type="smartScope"
-          :selection-mode="selectionMode"
-          :is-selected="isSelected"
-          :selected-count="selectedCount"
-          :initialized="booksInitialized"
-          @update:sort="tableSort = $event"
-          @action="handleBookAction"
-          @select="handleSelect"
-          @update:book="handleTableBookUpdate"
-          @load-more="load"
-          @select-all="handleSelectAllLoaded"
-          @enter-selection="enterSelectionMode"
-        />
-
-        <div v-if="effectiveViewMode !== 'table'" ref="sentinel" class="h-8 mt-4 flex items-center justify-center">
-          <span v-if="loading" class="text-xs text-muted-foreground">Loading...</span>
-          <span v-else-if="!hasMore && books.length > 0" class="text-xs text-muted-foreground"> All {{ total.toLocaleString() }} books loaded </span>
-        </div>
-      </template>
-    </main>
-  </section>
+          <BookListContent :page="page" />
+        </template>
+      </main>
+    </section>
+  </div>
 </template>
-
-<style scoped>
-.mobile-search-input::-webkit-search-decoration,
-.mobile-search-input::-webkit-search-cancel-button,
-.mobile-search-input::-webkit-search-results-button,
-.mobile-search-input::-webkit-search-results-decoration {
-  -webkit-appearance: none;
-}
-
-.mobile-search-input::-ms-clear,
-.mobile-search-input::-ms-reveal {
-  display: none;
-  width: 0;
-  height: 0;
-}
-</style>

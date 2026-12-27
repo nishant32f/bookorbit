@@ -1,6 +1,6 @@
 import { Transform, Type } from 'class-transformer';
-import type { GroupRule } from '@bookorbit/types';
-import { IsArray, IsBoolean, IsNotEmpty, IsObject, IsOptional, IsString, MaxLength, ValidateIf, ValidateNested } from 'class-validator';
+import { COVER_ASPECT_RATIOS, ICON_VALUE_MAX_LENGTH, type CoverAspectRatio, type SmartScopeFilter } from '@bookorbit/types';
+import { IsArray, IsBoolean, IsIn, IsNotEmpty, IsObject, IsOptional, IsString, MaxLength, ValidateIf, ValidateNested } from 'class-validator';
 import { SortSpecDto } from './create-smart-scope.dto';
 
 function trimString(value: unknown): unknown {
@@ -17,12 +17,12 @@ export class UpdateSmartScopeDto {
   @Transform(({ value }) => trimString(value))
   @IsString()
   @IsNotEmpty()
-  @MaxLength(64)
+  @MaxLength(ICON_VALUE_MAX_LENGTH)
   icon?: string;
 
   @IsOptional()
   @IsObject()
-  filter?: GroupRule | null;
+  filter?: SmartScopeFilter;
 
   @IsOptional()
   @IsArray()
@@ -30,7 +30,15 @@ export class UpdateSmartScopeDto {
   @Type(() => SortSpecDto)
   defaultSort?: SortSpecDto[];
 
-  @IsOptional()
+  @ValidateIf((_, value) => value !== undefined)
   @IsBoolean()
   isPublic?: boolean;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsBoolean()
+  syncToKobo?: boolean;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn(COVER_ASPECT_RATIOS)
+  coverAspectRatio?: CoverAspectRatio;
 }
